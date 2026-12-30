@@ -1,0 +1,17 @@
+[package]
+name = "virt-input-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Standalone CLI and JSONL session bridge for isolated Windows virtual input"
+
+[[bin]]
+name = "virt-input-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+virt-input-host = { path = "../virt-input-host", features = ["serde"] }

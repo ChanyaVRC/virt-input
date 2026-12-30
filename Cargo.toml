@@ -3,6 +3,7 @@ members = [
     "crates/virt-input-protocol",
     "crates/virt-input-hook",
     "crates/virt-input-host",
+    "crates/virt-input-cli",
 ]
 resolver = "3"
 
