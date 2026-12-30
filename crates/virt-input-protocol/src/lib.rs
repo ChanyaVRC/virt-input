@@ -83,6 +83,9 @@ pub const EVT_FLAG_COORD_NORMALIZED_Q16: u32 = 0x0002;
 pub const EVT_FLAG_SYSKEY: u32 = 0x0004;
 /// Optional event flag on [`EVT_CHAR`]: dispatch `WM_UNICHAR` instead of UTF-16 `WM_CHAR`.
 pub const EVT_FLAG_UNICHAR: u32 = 0x0008;
+/// Optional event flag on [`EVT_MOUSE_WHEEL`]/[`EVT_MOUSE_HWHEEL`]: use the DLL's live
+/// `cursor_screen_x`/`cursor_screen_y` instead of overwriting it with `arg0`/`arg1`.
+pub const EVT_FLAG_USE_LIVE_CURSOR: u32 = 0x0010;
 
 // =============================================================================
 // Shared State Feature Flags (`SharedVirtInputState::reserved_flags`)
@@ -783,6 +786,16 @@ mod tests {
 
     #[test]
     fn bitmask_constants_have_distinct_expected_abi_positions() {
+        assert_eq!(EVT_FLAG_COORD_SPACE_MASK, 0x0003);
+        assert_eq!(EVT_FLAG_SYSKEY, 0x0004);
+        assert_eq!(EVT_FLAG_UNICHAR, 0x0008);
+        assert_eq!(EVT_FLAG_USE_LIVE_CURSOR, 0x0010);
+        assert_eq!(
+            EVT_FLAG_USE_LIVE_CURSOR
+                & (EVT_FLAG_COORD_SPACE_MASK | EVT_FLAG_SYSKEY | EVT_FLAG_UNICHAR),
+            0
+        );
+
         assert_eq!(SHM_FLAG_SPOOF_WINDOW_VISIBILITY, 1);
         assert_eq!(SHM_FLAG_ROUTE_CHILD_WINDOWS, 2);
 
