@@ -105,7 +105,7 @@ pub struct TimingParams {
     pub drag_end_settle_ms: u64,
 }
 
-/// Predefined or custom pacing profile for input sequences.
+/// Predefined pacing profile for input sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -117,8 +117,6 @@ pub enum TimingProfile {
     /// Frame-paced timings tuned for 30-60 FPS game loops (matches legacy proven defaults).
     #[default]
     GameFrameDefault,
-    /// Caller-specified custom delays.
-    Custom(TimingParams),
 }
 
 impl TimingProfile {
@@ -163,7 +161,6 @@ impl TimingProfile {
                 drag_step_delay_ms: 22,
                 drag_end_settle_ms: 60,
             },
-            Self::Custom(p) => p,
         }
     }
 }

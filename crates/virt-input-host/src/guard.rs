@@ -1,13 +1,18 @@
 //! Configurable Anti-Cheat Auto-Detection Guard.
 //!
-//! Default policy ([`AntiCheatPolicy::Strict`]) enforces all 4 layers (target folder, loaded target
-//! modules, running processes, and running Windows services) before `OpenProcess` is ever called.
+//! Default policy ([`AntiCheatPolicy::Strict`]) enforces all 4 layers (target exe/folder, loaded
+//! target modules, running processes, and running Windows services) with fail-closed probe
+//! semantics before DLL injection.
 
 use crate::win32;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+
+/// Maximum directory entries inspected per anti-cheat folder scan so huge directories
+/// (e.g. `System32` or 50k-file game folders) cannot stall attachment.
+const MAX_DIR_SCAN_ENTRIES: usize = 2_000;
 
 /// Substring anti-cheat indicators matched case-insensitively.
 const ANTICHEAT_SUBSTR_INDICATORS: &[(&str, &str)] = &[
@@ -23,6 +28,7 @@ const ANTICHEAT_SUBSTR_INDICATORS: &[(&str, &str)] = &[
     ("gamemon", "GameGuard"),
     ("nprotect", "nProtect"),
     ("npggnt", "nProtect"),
+    ("npggsvc", "nProtect"),
     ("xigncode", "XIGNCODE"),
     ("xhunter1", "XIGNCODE"),
     ("wellbia", "XIGNCODE"),
@@ -55,7 +61,10 @@ pub(crate) const ANTICHEAT_SERVICE_NAMES: &[&str] = &[
     "EasyAntiCheat_EOS",
     "BEService",
     "BEDaisy",
+    "vgk",
     "vgc",
+    "Randgrid",
+    "npggsvc",
     "FACEIT",
     "FACEITService",
     "HoYoKProtect",
@@ -74,22 +83,14 @@ pub(crate) const ANTICHEAT_SERVICE_NAMES: &[&str] = &[
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum AntiCheatPolicy {
-    /// Strict default: scans target folder (depth 3), target modules, all running processes,
-    /// and all running Windows anti-cheat services.
+    /// Strict default: scans target exe/folder (depth 3, bounded), target modules, all running
+    /// processes, and all running Windows anti-cheat services. Fails closed on probe errors.
     #[default]
     Strict,
-    /// Scans only the target executable's directory and loaded modules (suitable for non-game
-    /// desktop automation when unrelated background services may exist on the host).
+    /// Scans only the target executable's filename, directory, and loaded modules (suitable for
+    /// non-game desktop automation when unrelated background services may exist on the host).
+    /// Fails closed on module-probe errors.
     TargetOnly,
-    /// Fine-grained custom policy.
-    Custom {
-        scan_target_dir: bool,
-        scan_target_modules: bool,
-        scan_running_processes: bool,
-        scan_running_services: bool,
-        extra_indicators: Vec<String>,
-        ignored_indicators: Vec<String>,
-    },
     /// Disables anti-cheat probing (for controlled synthetic test harnesses only).
     Disabled,
 }
@@ -110,6 +111,14 @@ impl AntiCheatFinding {
             "anticheat_detected:{}:{}:{}",
             self.indicator, self.source, self.detail
         )
+    }
+
+    fn probe_error(source: &str, detail: String) -> Self {
+        Self {
+            source: source.to_string(),
+            indicator: "GuardProbeError".to_string(),
+            detail,
+        }
     }
 }
 
@@ -148,63 +157,75 @@ pub fn match_anticheat_name(raw: &str) -> Option<&'static str> {
     None
 }
 
-fn match_with_custom(raw: &str, extra: &[String], ignored: &[String]) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if let Some(label) = match_anticheat_name(raw) {
-        let label_lower = label.to_ascii_lowercase();
-        if !ignored.iter().any(|ig| {
-            ig.trim().eq_ignore_ascii_case(&label_lower) || ig.trim().eq_ignore_ascii_case(&lower)
-        }) {
-            return Some(label.to_string());
-        }
-    }
-    for custom in extra {
-        let needle = custom.trim().to_ascii_lowercase();
-        if !needle.is_empty() && lower.contains(&needle) {
-            return Some(format!("Custom({custom})"));
-        }
-    }
-    None
-}
-
-/// Recursively scans `dir` up to `max_depth` for any anti-cheat file or folder trace.
+/// Recursively scans `dir` up to `max_depth` (bounded to [`MAX_DIR_SCAN_ENTRIES`] entries) for any
+/// anti-cheat file or folder trace.
 pub fn scan_dir_for_anticheat(dir: &Path, max_depth: usize) -> Option<AntiCheatFinding> {
-    scan_dir_inner(dir, 0, max_depth, &[], &[])
+    let mut remaining = MAX_DIR_SCAN_ENTRIES;
+    scan_dir_inner(dir, 0, max_depth, &mut remaining)
 }
 
 fn scan_dir_inner(
     dir: &Path,
     depth: usize,
     max_depth: usize,
-    extra: &[String],
-    ignored: &[String],
+    remaining: &mut usize,
 ) -> Option<AntiCheatFinding> {
-    if depth > max_depth {
+    if depth > max_depth || *remaining == 0 {
         return None;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return None;
     };
     for entry in rd.flatten() {
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(label) = match_with_custom(&name, extra, ignored) {
+        if let Some(label) = match_anticheat_name(&name) {
             return Some(AntiCheatFinding {
                 source: "game_dir".to_string(),
-                indicator: label,
+                indicator: label.to_string(),
                 detail: name,
             });
         }
         if depth < max_depth
+            && *remaining > 0
             && entry.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(found) = scan_dir_inner(&entry.path(), depth + 1, max_depth, extra, ignored)
+            && let Some(found) = scan_dir_inner(&entry.path(), depth + 1, max_depth, remaining)
         {
             return Some(found);
         }
     }
     None
+}
+
+fn match_exe_filename(exe_path: Option<&Path>) -> Result<(), AntiCheatFinding> {
+    if let Some(fname) = exe_path.and_then(Path::file_name) {
+        let name = fname.to_string_lossy();
+        if let Some(label) = match_anticheat_name(&name) {
+            return Err(AntiCheatFinding {
+                source: "target_exe".to_string(),
+                indicator: label.to_string(),
+                detail: name.into_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_names(source: &str, names: &[String]) -> Result<(), AntiCheatFinding> {
+    for item in names {
+        if let Some(label) = match_anticheat_name(item) {
+            return Err(AntiCheatFinding {
+                source: source.to_string(),
+                indicator: label.to_string(),
+                detail: item.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Pure, testable evaluator across all 4 anti-cheat probe inputs using the strict built-in list.
@@ -231,77 +252,81 @@ pub fn evaluate_anticheat_probes_with_policy(
     target_modules: &[String],
     running_services: &[String],
 ) -> Result<(), AntiCheatFinding> {
-    let (scan_dir, scan_mods, scan_procs, scan_svcs, extra, ignored): (
-        bool,
-        bool,
-        bool,
-        bool,
-        &[String],
-        &[String],
-    ) = match policy {
+    let (scan_dir, scan_mods, scan_procs, scan_svcs) = match policy {
         AntiCheatPolicy::Disabled => return Ok(()),
-        AntiCheatPolicy::Strict => (true, true, true, true, &[], &[]),
-        AntiCheatPolicy::TargetOnly => (true, true, false, false, &[], &[]),
-        AntiCheatPolicy::Custom {
-            scan_target_dir,
-            scan_target_modules,
-            scan_running_processes,
-            scan_running_services,
-            extra_indicators,
-            ignored_indicators,
-        } => (
-            *scan_target_dir,
-            *scan_target_modules,
-            *scan_running_processes,
-            *scan_running_services,
-            extra_indicators.as_slice(),
-            ignored_indicators.as_slice(),
-        ),
+        AntiCheatPolicy::Strict => (true, true, true, true),
+        AntiCheatPolicy::TargetOnly => (true, true, false, false),
     };
 
-    if scan_dir
-        && let Some(dir) = target_dir
-        && let Some(found) = scan_dir_inner(dir, 0, 3, extra, ignored)
-    {
-        return Err(found);
-    }
-    if scan_mods {
-        for m in target_modules {
-            if let Some(label) = match_with_custom(m, extra, ignored) {
-                return Err(AntiCheatFinding {
-                    source: "target_module".to_string(),
-                    indicator: label,
-                    detail: m.clone(),
-                });
-            }
-        }
+    if scan_svcs {
+        check_names("running_service", running_services)?;
     }
     if scan_procs {
-        for p in running_procs {
-            if let Some(label) = match_with_custom(p, extra, ignored) {
-                return Err(AntiCheatFinding {
-                    source: "running_process".to_string(),
-                    indicator: label,
-                    detail: p.clone(),
-                });
-            }
-        }
+        check_names("running_process", running_procs)?;
     }
-    if scan_svcs {
-        for s in running_services {
-            if let Some(label) = match_with_custom(s, extra, ignored) {
-                return Err(AntiCheatFinding {
-                    source: "running_service".to_string(),
-                    indicator: label,
-                    detail: s.clone(),
-                });
-            }
-        }
+    if scan_mods {
+        check_names("target_module", target_modules)?;
+    }
+    if scan_dir
+        && let Some(dir) = target_dir.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = scan_dir_for_anticheat(dir, 3)
+    {
+        return Err(found);
     }
     Ok(())
 }
 
-/// Runs the live OS anti-cheat guard for `exe_path` and `pid` under `policy`.
+/// Runs global + explicit-filename anti-cheat checks that do not require opening the target
+/// process handle (`exe_path` filename -> running services -> running processes).
+pub(crate) fn check_anticheat_pre_open(
+    policy: &AntiCheatPolicy,
+    exe_path: Option<&Path>,
+) -> Result<(), AntiCheatFinding> {
+    if matches!(policy, AntiCheatPolicy::Disabled) {
+        return Ok(());
+    }
+    match_exe_filename(exe_path)?;
+    if matches!(policy, AntiCheatPolicy::Strict) {
+        let services = win32::enumerate_running_anticheat_services()
+            .map_err(|e| AntiCheatFinding::probe_error("running_service", e))?;
+        check_names("running_service", &services)?;
+
+        let procs = win32::enumerate_running_process_names()
+            .map_err(|e| AntiCheatFinding::probe_error("running_process", e))?;
+        check_names("running_process", &procs)?;
+    }
+    Ok(())
+}
+
+/// Runs target-specific anti-cheat checks (`exe_path` filename -> target loaded modules ->
+/// bounded target directory walk) in fastest-first order.
+pub(crate) fn check_anticheat_target_only(
+    policy: &AntiCheatPolicy,
+    exe_path: Option<&Path>,
+    pid: u32,
+) -> Result<(), AntiCheatFinding> {
+    if matches!(policy, AntiCheatPolicy::Disabled) {
+        return Ok(());
+    }
+    match_exe_filename(exe_path)?;
+
+    let modules = win32::enumerate_process_module_names(pid)
+        .map_err(|e| AntiCheatFinding::probe_error("target_module", e))?;
+    check_names("target_module", &modules)?;
+
+    if let Some(dir) = exe_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = scan_dir_for_anticheat(dir, 3)
+    {
+        return Err(found);
+    }
+    Ok(())
+}
+
+/// Runs the live OS anti-cheat guard for `exe_path` and `pid` under `policy`, short-circuiting
+/// fastest-first (`exe_path` filename -> services -> processes -> modules -> bounded dir walk)
+/// and failing closed on snapshot/SCM errors.
 pub fn check_anticheat_guard(
     policy: &AntiCheatPolicy,
     exe_path: Option<&Path>,
@@ -310,55 +335,9 @@ pub fn check_anticheat_guard(
     if matches!(policy, AntiCheatPolicy::Disabled) {
         return Ok(());
     }
+    check_anticheat_pre_open(policy, exe_path)?;
     let resolved_exe = exe_path
         .map(PathBuf::from)
         .or_else(|| win32::query_process_image_path(pid));
-    let target_dir = resolved_exe.as_deref().and_then(Path::parent);
-    let need_procs = matches!(
-        policy,
-        AntiCheatPolicy::Strict
-            | AntiCheatPolicy::Custom {
-                scan_running_processes: true,
-                ..
-            }
-    );
-    let need_svcs = matches!(
-        policy,
-        AntiCheatPolicy::Strict
-            | AntiCheatPolicy::Custom {
-                scan_running_services: true,
-                ..
-            }
-    );
-    let need_mods = matches!(
-        policy,
-        AntiCheatPolicy::Strict
-            | AntiCheatPolicy::TargetOnly
-            | AntiCheatPolicy::Custom {
-                scan_target_modules: true,
-                ..
-            }
-    );
-    let running_procs = if need_procs {
-        win32::enumerate_running_process_names()
-    } else {
-        Vec::new()
-    };
-    let target_modules = if need_mods {
-        win32::enumerate_process_module_names(pid)
-    } else {
-        Vec::new()
-    };
-    let running_services = if need_svcs {
-        win32::enumerate_running_anticheat_services()
-    } else {
-        Vec::new()
-    };
-    evaluate_anticheat_probes_with_policy(
-        policy,
-        target_dir,
-        &running_procs,
-        &target_modules,
-        &running_services,
-    )
+    check_anticheat_target_only(policy, resolved_exe.as_deref(), pid)
 }

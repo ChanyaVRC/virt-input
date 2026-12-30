@@ -69,6 +69,7 @@ mod hidden_child {
     const WM_KEYUP: UINT = 0x0101;
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
+    const WM_SYSKEYUP: UINT = 0x0105;
     const WM_LBUTTONDOWN: UINT = 0x0201;
     const WM_LBUTTONUP: UINT = 0x0202;
     const WM_LBUTTONDBLCLK: UINT = 0x0203;
@@ -484,6 +485,11 @@ mod hidden_child {
                 let vk = wparam as u32;
                 let scan = ((lparam as usize >> 16) & 0xFF) as u32;
                 emit_line(&format!("EVT SYSKEYDOWN vk={vk} scan=0x{scan:02X}"));
+                0
+            }
+            WM_SYSKEYUP => {
+                let vk = wparam as u32;
+                emit_line(&format!("EVT SYSKEYUP vk={vk}"));
                 0
             }
             WM_KEYUP => {
@@ -1556,7 +1562,13 @@ fn real_process_tier1_unicode_hwheel_xbutton_dblclk_msgpos_latch_visibility_and_
                 l.starts_with("EVT SYSKEYDOWN vk=120")
             })
             .is_some(),
-        "missing sys F9 event"
+        "missing sys F9 down event"
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| { l == "EVT SYSKEYUP vk=120" })
+            .is_some(),
+        "missing sys F9 up event"
     );
     target.send_cmd("QUERY_LATCH 120");
     let latch_resp = target

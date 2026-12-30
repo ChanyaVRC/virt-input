@@ -37,6 +37,7 @@ pub use win32::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use virt_input_protocol::{
         BTN_LEFT, EVT_FLAG_COORD_CLIENT, EVT_KEY_DOWN, EVT_KEY_UP, EVT_MOUSE_DOWN, EVT_MOUSE_MOVE,
         EVT_MOUSE_UP,
@@ -52,11 +53,13 @@ mod tests {
             "vgc.exe",
             "GameGuard.des",
             "nProtect",
+            "npggsvc",
             "XIGNCODE3",
             "mhyprot2.sys",
             "HoYoKProtect.sys",
             "FACEITService.exe",
             "ricochet_driver.sys",
+            "Randgrid",
             "DenuvoAntiCheat.dll",
         ] {
             assert!(
@@ -77,6 +80,28 @@ mod tests {
                 "unexpected false positive for '{clean}'"
             );
         }
+
+        // Verify critical kernel/driver service names are probed by default.
+        for required_svc in ["vgk", "Randgrid", "npggsvc"] {
+            assert!(
+                guard::ANTICHEAT_SERVICE_NAMES.contains(&required_svc),
+                "ANTICHEAT_SERVICE_NAMES must contain '{required_svc}'"
+            );
+            assert!(
+                match_anticheat_name(required_svc).is_some(),
+                "match_anticheat_name must match service '{required_svc}'"
+            );
+        }
+
+        // Bare exe_path (no parent directory) must match directly before walking parent().
+        let bare_err = check_anticheat_guard(
+            &AntiCheatPolicy::TargetOnly,
+            Some(Path::new("start_protected_game.exe")),
+            0,
+        )
+        .expect_err("bare anti-cheat exe_path must be blocked");
+        assert_eq!(bare_err.source, "target_exe");
+        assert_eq!(bare_err.indicator, "EasyAntiCheat");
 
         // Strict policy blocks running service/process
         assert!(evaluate_anticheat_probes(None, &["BEService.exe".into()], &[], &[]).is_err());
@@ -148,6 +173,22 @@ mod tests {
         assert_eq!(drag_game[1].0.arg2, BTN_LEFT);
         assert_eq!(drag_game.last().expect("up").0.kind, EVT_MOUSE_UP);
 
+        // Extreme i32 coordinates must interpolate via f64 without overflow or wraparound.
+        let drag_extreme = build_mouse_drag_sequence(
+            i32::MIN,
+            i32::MAX,
+            i32::MAX,
+            i32::MIN,
+            MouseButton::Left,
+            CoordSpace::Screen,
+            TimingProfile::DesktopUi,
+        );
+        assert_eq!(drag_extreme.len(), 9);
+        assert_eq!(drag_extreme[0].0.arg0, i32::MIN);
+        assert_eq!(drag_extreme[0].0.arg1, i32::MAX);
+        assert_eq!(drag_extreme.last().expect("up").0.arg0, i32::MAX);
+        assert_eq!(drag_extreme.last().expect("up").0.arg1, i32::MIN);
+
         let click = build_mouse_click_sequence(
             500,
             400,
@@ -162,6 +203,61 @@ mod tests {
         assert_eq!(click[2].0.kind, EVT_MOUSE_DOWN);
         assert_eq!(click[3].0.kind, EVT_MOUSE_UP);
         assert_eq!(click[4].0.kind, EVT_KEY_UP);
+    }
+
+    #[test]
+    fn wheel_delta_clamps_to_i16_and_verbatim_unc_prefix_normalizes() {
+        assert_eq!(session::clamp_wheel_delta(1), 120);
+        assert_eq!(session::clamp_wheel_delta(-2), -240);
+        assert_eq!(session::clamp_wheel_delta(300), i32::from(i16::MAX));
+        assert_eq!(session::clamp_wheel_delta(-300), i32::from(i16::MIN));
+        assert_eq!(session::clamp_wheel_delta(i32::MAX), i32::from(i16::MAX));
+        assert_eq!(session::clamp_wheel_delta(i32::MIN), i32::from(i16::MIN));
+
+        assert_eq!(
+            win32::strip_win32_verbatim_prefix(r"\\?\UNC\fileserver\share\virt_input_hook.dll"),
+            r"\\fileserver\share\virt_input_hook.dll"
+        );
+        assert_eq!(
+            win32::strip_win32_verbatim_prefix(r"\\?\C:\dir\virt_input_hook.dll"),
+            r"C:\dir\virt_input_hook.dll"
+        );
+        assert_eq!(
+            win32::strip_win32_verbatim_prefix(r"\\?\日本語\virt_input_hook.dll"),
+            r"日本語\virt_input_hook.dll"
+        );
+        assert_eq!(
+            win32::strip_win32_verbatim_prefix(r"C:\plain\virt_input_hook.dll"),
+            r"C:\plain\virt_input_hook.dll"
+        );
+    }
+
+    #[test]
+    fn resolve_dll_path_fails_immediately_on_missing_explicit_and_rejects_non_pe() {
+        let missing = std::env::temp_dir().join("virt_input_definitely_missing_hook_12345.dll");
+        let _ = std::fs::remove_file(&missing);
+
+        let err = resolve_dll_path(Some(&missing)).expect_err("missing explicit x64 path");
+        assert_eq!(
+            err,
+            VirtInputError::DllNotFound {
+                searched: vec![missing.to_string_lossy().into_owned()],
+            }
+        );
+
+        let err_x86 = resolve_dll_path_x86(Some(&missing)).expect_err("missing explicit x86 path");
+        assert_eq!(
+            err_x86,
+            VirtInputError::DllNotFound {
+                searched: vec![missing.to_string_lossy().into_owned()],
+            }
+        );
+
+        let bad_pe =
+            std::env::temp_dir().join(format!("virt_input_non_pe_{}.bin", std::process::id()));
+        std::fs::write(&bad_pe, b"NOT_A_PE_HEADER_1234567890").expect("write non-pe temp file");
+        assert_eq!(win32::pe_file_arch(&bad_pe), None);
+        let _ = std::fs::remove_file(&bad_pe);
     }
 
     #[test]
@@ -207,57 +303,84 @@ mod tests {
     }
 
     #[test]
-    fn pe32_export_parser_and_process_arch_detection_work() {
-        // Synthesize a minimal in-memory PE32 (0x010B) image with 3 sorted exports.
-        let mut img = vec![0u8; 0x600];
+    fn pe32_export_parser_handles_near_end_names_rejects_forwarded_and_detects_arch() {
+        // Synthesize a minimal in-memory PE32 (0x010B) image whose export name sits at the
+        // very end of the buffer (within 64 bytes of image end) and includes a forwarded export.
+        let mut img = vec![0u8; 0x520];
         img[0] = b'M';
         img[1] = b'Z';
         img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
         img[0x80..0x84].copy_from_slice(b"PE\0\0");
         img[0x80 + 24..0x80 + 26].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32 magic
+        img[0x80 + 116..0x80 + 120].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
         img[0x80 + 120..0x80 + 124].copy_from_slice(&0x200u32.to_le_bytes()); // Export dir RVA
+        img[0x80 + 124..0x80 + 128].copy_from_slice(&0x100u32.to_le_bytes()); // Export dir Size (0x200..0x300)
 
         // Export directory at 0x200
-        img[0x200 + 24..0x200 + 28].copy_from_slice(&3u32.to_le_bytes()); // NumberOfNames = 3
+        img[0x200 + 20..0x200 + 24].copy_from_slice(&4u32.to_le_bytes()); // NumberOfFunctions = 4
+        img[0x200 + 24..0x200 + 28].copy_from_slice(&4u32.to_le_bytes()); // NumberOfNames = 4
         img[0x200 + 28..0x200 + 32].copy_from_slice(&0x300u32.to_le_bytes()); // AddressOfFunctions
         img[0x200 + 32..0x200 + 36].copy_from_slice(&0x320u32.to_le_bytes()); // AddressOfNames
         img[0x200 + 36..0x200 + 40].copy_from_slice(&0x340u32.to_le_bytes()); // AddressOfNameOrdinals
 
-        // Functions table at 0x300 (ord 0..3)
-        img[0x300..0x304].copy_from_slice(&0x1111u32.to_le_bytes());
-        img[0x304..0x308].copy_from_slice(&0x2222u32.to_le_bytes());
-        img[0x308..0x30C].copy_from_slice(&0x3333u32.to_le_bytes());
+        // Functions table at 0x300 (ord 0..4); RVAs must stay inside image_size (0x520)
+        img[0x300..0x304].copy_from_slice(&0x410u32.to_le_bytes()); // ord 0 -> LoadLibraryA
+        img[0x304..0x308].copy_from_slice(&0x250u32.to_le_bytes()); // ord 1 -> forwarded (inside 0x200..0x300!)
+        img[0x308..0x30C].copy_from_slice(&0x430u32.to_le_bytes()); // ord 2 -> LoadLibraryW
+        img[0x30C..0x310].copy_from_slice(&0x450u32.to_le_bytes()); // ord 3 -> VirtualFree
 
-        // Sorted names at 0x400, 0x420, 0x440
-        img[0x400..0x40D].copy_from_slice(b"LoadLibraryA\0");
-        img[0x420..0x42D].copy_from_slice(b"LoadLibraryW\0");
-        img[0x440..0x44C].copy_from_slice(b"VirtualFree\0");
+        // Forwarded ASCII target string inside Export Directory (0x250)
+        img[0x250..0x265].copy_from_slice(b"KERNELBASE.FwdExport\0");
 
-        img[0x320..0x324].copy_from_slice(&0x400u32.to_le_bytes());
-        img[0x324..0x328].copy_from_slice(&0x420u32.to_le_bytes());
-        img[0x328..0x32C].copy_from_slice(&0x440u32.to_le_bytes());
+        // Sorted export names: place "VirtualFree\0" at the very tail of the image (0x514..0x520,
+        // only 12 bytes before image_size) so an unclamped 64-byte read would fail!
+        img[0x480..0x48B].copy_from_slice(b"FwdExportA\0");
+        img[0x4A0..0x4AD].copy_from_slice(b"LoadLibraryA\0");
+        img[0x4C0..0x4CD].copy_from_slice(b"LoadLibraryW\0");
+        img[0x514..0x520].copy_from_slice(b"VirtualFree\0");
 
-        img[0x340..0x342].copy_from_slice(&0u16.to_le_bytes());
-        img[0x342..0x344].copy_from_slice(&2u16.to_le_bytes()); // LoadLibraryW -> ordinal 2 -> 0x3333
-        img[0x344..0x346].copy_from_slice(&1u16.to_le_bytes());
+        img[0x320..0x324].copy_from_slice(&0x480u32.to_le_bytes());
+        img[0x324..0x328].copy_from_slice(&0x4A0u32.to_le_bytes());
+        img[0x328..0x32C].copy_from_slice(&0x4C0u32.to_le_bytes());
+        img[0x32C..0x330].copy_from_slice(&0x514u32.to_le_bytes());
+
+        img[0x340..0x342].copy_from_slice(&1u16.to_le_bytes()); // FwdExportA -> ord 1 (forwarded)
+        img[0x342..0x344].copy_from_slice(&0u16.to_le_bytes()); // LoadLibraryA -> ord 0 -> 0x410
+        img[0x344..0x346].copy_from_slice(&2u16.to_le_bytes()); // LoadLibraryW -> ord 2 -> 0x430
+        img[0x346..0x348].copy_from_slice(&3u16.to_le_bytes()); // VirtualFree -> ord 3 -> 0x450
 
         let reader = |rva: usize, buf: &mut [u8]| -> bool {
-            if rva + buf.len() <= img.len() {
-                buf.copy_from_slice(&img[rva..rva + buf.len()]);
+            if let Some(end) = rva.checked_add(buf.len())
+                && end <= img.len()
+            {
+                buf.copy_from_slice(&img[rva..end]);
                 true
             } else {
                 false
             }
         };
         assert_eq!(
-            win32::find_pe32_export_rva(reader, "LoadLibraryW"),
-            Some(0x3333)
+            win32::find_pe32_export_rva(reader, img.len(), "LoadLibraryW"),
+            Some(0x430)
         );
         assert_eq!(
-            win32::find_pe32_export_rva(reader, "LoadLibraryA"),
-            Some(0x1111)
+            win32::find_pe32_export_rva(reader, img.len(), "LoadLibraryA"),
+            Some(0x410)
         );
-        assert_eq!(win32::find_pe32_export_rva(reader, "MissingExport"), None);
+        // Near-end export name succeeds without partial-copy failure.
+        assert_eq!(
+            win32::find_pe32_export_rva(reader, img.len(), "VirtualFree"),
+            Some(0x450)
+        );
+        // Forwarded export inside export_rva..export_rva+export_size must be rejected!
+        assert_eq!(
+            win32::find_pe32_export_rva(reader, img.len(), "FwdExportA"),
+            None
+        );
+        assert_eq!(
+            win32::find_pe32_export_rva(reader, img.len(), "MissingExport"),
+            None
+        );
 
         #[cfg(windows)]
         {
