@@ -5,6 +5,7 @@
 
 use crate::SharedVirtInputState;
 use core::sync::atomic::{Ordering, fence};
+use std::time::{Duration, Instant};
 
 /// Maximum XInput controller slots (`0..4`).
 pub const XUSER_MAX_COUNT: u32 = 4;
@@ -29,6 +30,17 @@ pub const GAMEPAD_BTN_Y: u16 = 0x8000;
 
 const HEADER_CONNECTED_BIT: u64 = 1u64 << 32;
 const WORDS_PER_USER: usize = 4;
+const MAX_FAST_SPINS: u32 = 64;
+const MAX_YIELD_SPINS: u32 = 512;
+const STALE_ODD_TIMEOUT: Duration = Duration::from_millis(50);
+
+#[inline]
+const fn next_even_seq(even_seq: u32) -> u32 {
+    match even_seq.wrapping_add(2) {
+        0 => 2,
+        n => n,
+    }
+}
 
 /// Virtual XInput controller input snapshot matching Win32 `XINPUT_GAMEPAD`.
 #[repr(C)]
@@ -113,22 +125,133 @@ impl SharedVirtInputState {
         }
     }
 
-    fn write_gamepad_slot(&self, base: usize, connected: bool, words: Option<(u64, u64)>) {
-        let prev = self.ext_reserved[base].load(Ordering::Acquire);
-        let prev_seq = (prev as u32) & !1u32;
-        let next_even = match prev_seq.wrapping_add(2) {
-            0 => 2,
-            n => n,
-        };
-        let next_hdr = u64::from(next_even) | if connected { HEADER_CONNECTED_BIT } else { 0 };
-        if let Some((w0, w1)) = words {
-            let odd_hdr = u64::from(prev_seq | 1) | (prev & HEADER_CONNECTED_BIT);
-            self.ext_reserved[base].store(odd_hdr, Ordering::Release);
-            fence(Ordering::Release);
-            self.ext_reserved[base + 1].store(w0, Ordering::Relaxed);
-            self.ext_reserved[base + 2].store(w1, Ordering::Relaxed);
+    #[inline]
+    fn commit_gamepad_words(&self, base: usize, odd_hdr: u64, final_hdr: u64, w0: u64, w1: u64) {
+        fence(Ordering::Release);
+        self.ext_reserved[base + 1].store(w0, Ordering::Relaxed);
+        self.ext_reserved[base + 2].store(w1, Ordering::Relaxed);
+        let _ = self.ext_reserved[base].compare_exchange(
+            odd_hdr,
+            final_hdr,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn write_gamepad_slot(&self, base: usize, connected: Option<bool>, words: Option<(u64, u64)>) {
+        let mut prev = self.ext_reserved[base].load(Ordering::Acquire);
+        let mut last_odd: Option<u64> = None;
+        let mut same_odd_spins: u32 = 0;
+        let mut stale_since: Option<Instant> = None;
+
+        loop {
+            if (prev & 1) == 0 {
+                last_odd = None;
+                same_odd_spins = 0;
+                stale_since = None;
+
+                let keep_connected = (prev & HEADER_CONNECTED_BIT) != 0;
+                let final_connected = match connected {
+                    Some(c) => c,
+                    None if !keep_connected => return,
+                    None => true,
+                };
+                let prev_seq = prev as u32;
+                let next_even = next_even_seq(prev_seq);
+                let final_hdr = u64::from(next_even)
+                    | if final_connected {
+                        HEADER_CONNECTED_BIT
+                    } else {
+                        0
+                    };
+
+                if let Some((w0, w1)) = words {
+                    let odd_hdr = u64::from(prev_seq | 1) | (prev & HEADER_CONNECTED_BIT);
+                    match self.ext_reserved[base].compare_exchange_weak(
+                        prev,
+                        odd_hdr,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.commit_gamepad_words(base, odd_hdr, final_hdr, w0, w1);
+                            return;
+                        }
+                        Err(actual) => {
+                            prev = actual;
+                            continue;
+                        }
+                    }
+                } else {
+                    match self.ext_reserved[base].compare_exchange_weak(
+                        prev,
+                        final_hdr,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => {
+                            prev = actual;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if last_odd == Some(prev) {
+                same_odd_spins = same_odd_spins.saturating_add(1);
+            } else {
+                last_odd = Some(prev);
+                same_odd_spins = 1;
+                stale_since = None;
+            }
+
+            if same_odd_spins <= MAX_FAST_SPINS {
+                core::hint::spin_loop();
+                prev = self.ext_reserved[base].load(Ordering::Acquire);
+                continue;
+            }
+            if same_odd_spins <= MAX_YIELD_SPINS {
+                std::thread::yield_now();
+                prev = self.ext_reserved[base].load(Ordering::Acquire);
+                continue;
+            }
+
+            let start = stale_since.get_or_insert_with(Instant::now);
+            if start.elapsed() < STALE_ODD_TIMEOUT {
+                std::thread::sleep(Duration::from_millis(1));
+                prev = self.ext_reserved[base].load(Ordering::Acquire);
+                continue;
+            }
+
+            // Stale-odd recovery: CAS to a distinct odd sequence so only one surviving writer
+            // takes ownership if a peer process died mid-write, then overwrite both data words.
+            let prev_seq = (prev as u32) & !1u32;
+            let rec_seq = next_even_seq(prev_seq);
+            let rec_odd = u64::from(rec_seq | 1) | (prev & HEADER_CONNECTED_BIT);
+            match self.ext_reserved[base].compare_exchange(
+                prev,
+                rec_odd,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let (w0, w1) = words.unwrap_or((0, 0));
+                    let final_connected = connected.unwrap_or((prev & HEADER_CONNECTED_BIT) != 0);
+                    let final_hdr = u64::from(next_even_seq(rec_seq))
+                        | if final_connected {
+                            HEADER_CONNECTED_BIT
+                        } else {
+                            0
+                        };
+                    self.commit_gamepad_words(base, rec_odd, final_hdr, w0, w1);
+                    return;
+                }
+                Err(actual) => {
+                    prev = actual;
+                }
+            }
         }
-        self.ext_reserved[base].store(next_hdr, Ordering::Release);
     }
 
     /// Sets whether virtual controller slot `user_index` (`0..4`) is connected.
@@ -137,7 +260,7 @@ impl SharedVirtInputState {
             return;
         };
         let words = (!connected).then_some((0, 0));
-        self.write_gamepad_slot(base, connected, words);
+        self.write_gamepad_slot(base, Some(connected), words);
     }
 
     /// Returns `true` iff virtual controller slot `user_index` (`0..4`) is connected.
@@ -154,7 +277,11 @@ impl SharedVirtInputState {
         let Some(base) = Self::gamepad_base(user_index) else {
             return;
         };
-        self.write_gamepad_slot(base, true, Some((pack_word0(state), pack_word1(state))));
+        self.write_gamepad_slot(
+            base,
+            Some(true),
+            Some((pack_word0(state), pack_word1(state))),
+        );
     }
 
     /// Resets buttons, triggers, and sticks for `user_index` to neutral while keeping its
@@ -163,17 +290,13 @@ impl SharedVirtInputState {
         let Some(base) = Self::gamepad_base(user_index) else {
             return;
         };
-        let connected =
-            (self.ext_reserved[base].load(Ordering::Acquire) & HEADER_CONNECTED_BIT) != 0;
-        self.write_gamepad_slot(base, connected, Some((0, 0)));
+        self.write_gamepad_slot(base, None, Some((0, 0)));
     }
 
     /// Resets all 4 virtual controller slots to neutral inputs while preserving connection state.
     pub fn reset_all_gamepads_neutral(&self) {
         for idx in 0..XUSER_MAX_COUNT {
-            if self.is_gamepad_connected(idx) {
-                self.reset_gamepad(idx);
-            }
+            self.reset_gamepad(idx);
         }
     }
 
@@ -181,7 +304,7 @@ impl SharedVirtInputState {
     pub fn disconnect_all_gamepads(&self) {
         for idx in 0..XUSER_MAX_COUNT {
             let base = (idx as usize) * WORDS_PER_USER;
-            self.write_gamepad_slot(base, false, Some((0, 0)));
+            self.write_gamepad_slot(base, Some(false), Some((0, 0)));
             self.ext_reserved[base + 3].store(0, Ordering::Release);
         }
     }
