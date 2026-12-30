@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/virt-input-protocol",
+    "crates/virt-input-hook",
 ]
 resolver = "3"
 

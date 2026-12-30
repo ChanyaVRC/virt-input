@@ -1,0 +1,1446 @@
+//! Opt-in Pre-Mute WASAPI Audio Tap (`IAudioClient` / `IAudioRenderClient`) -> `KAUD` v1 UDP.
+//!
+//! Compiled ONLY when the `wasapi-audio-tap` Cargo feature is enabled so generic virtual-input
+//! builds have zero `ole32` linkage, zero COM initialization, and zero UDP sender threads.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use virt_input_protocol::audio::{
+    KAUD_FLAG_DLL_TAP, KAUD_FLAG_LOCAL_MUTED, KAUD_HEADER_LEN, KAUD_MAGIC, KAUD_VERSION,
+};
+
+/// Power-of-two capacity (~341 ms @ 48 kHz stereo) stored statically with zero heap allocation.
+pub const AUDIO_TAP_RING_CAP: usize = 16_384;
+const AUDIO_TAP_RING_MASK: usize = AUDIO_TAP_RING_CAP - 1;
+/// Stereo frames per UDP packet (480 frames = 10 ms @ 48 kHz -> 1,936 B datagram, well below MTU).
+pub const KAUD_FRAMES_PER_PACKET: usize = 480;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormatInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub is_float: bool,
+}
+
+impl AudioFormatInfo {
+    pub const fn default_48k_f32_stereo() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            is_float: true,
+        }
+    }
+
+    #[inline]
+    pub const fn block_align(self) -> usize {
+        (self.channels as usize) * ((self.bits_per_sample as usize) / 8)
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.sample_rate >= 8_000
+            && self.sample_rate <= 192_000
+            && self.channels >= 1
+            && self.channels <= 16
+            && matches!(self.bits_per_sample, 16 | 24 | 32)
+    }
+}
+
+/// Wait-free static ring buffer storing packed stereo `i16` frames (`(L as u16) | ((R as u16) << 16)`).
+pub struct LockFreeAudioTapRing {
+    frames: [AtomicU32; AUDIO_TAP_RING_CAP],
+    write_idx: AtomicU64,
+    read_idx: AtomicU64,
+    writer_busy: AtomicBool,
+    sample_rate: AtomicU32,
+    source_channels: AtomicU32,
+}
+
+impl LockFreeAudioTapRing {
+    pub const fn new() -> Self {
+        #[allow(clippy::declare_interior_mutable_const)]
+        const ZERO: AtomicU32 = AtomicU32::new(0);
+        Self {
+            frames: [ZERO; AUDIO_TAP_RING_CAP],
+            write_idx: AtomicU64::new(0),
+            read_idx: AtomicU64::new(0),
+            writer_busy: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(48_000),
+            source_channels: AtomicU32::new(2),
+        }
+    }
+
+    #[inline]
+    fn pack_stereo(l: i16, r: i16) -> u32 {
+        (l as u16 as u32) | ((r as u16 as u32) << 16)
+    }
+
+    #[inline]
+    fn unpack_stereo(packed: u32) -> (i16, i16) {
+        (
+            (packed & 0xFFFF) as u16 as i16,
+            ((packed >> 16) & 0xFFFF) as u16 as i16,
+        )
+    }
+
+    pub fn clear(&self) {
+        let w = self.write_idx.load(Ordering::Acquire);
+        self.read_idx.store(w, Ordering::Release);
+    }
+
+    pub fn available_frames(&self) -> usize {
+        let w = self.write_idx.load(Ordering::Acquire);
+        let r = self.read_idx.load(Ordering::Relaxed);
+        w.wrapping_sub(r) as usize
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        let sr = self.sample_rate.load(Ordering::Acquire);
+        if (8_000..=192_000).contains(&sr) {
+            sr
+        } else {
+            48_000
+        }
+    }
+
+    pub fn source_channels(&self) -> u32 {
+        self.source_channels.load(Ordering::Acquire).clamp(1, 16)
+    }
+
+    #[inline]
+    fn try_enter_writer(&self) -> bool {
+        for _ in 0..64 {
+            if self
+                .writer_busy
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// Converts raw WASAPI PCM bytes into stereo `i16` and pushes them into the ring buffer
+    /// without heap allocation.
+    pub fn push_wasapi_pcm(
+        &self,
+        raw: Option<&[u8]>,
+        num_frames: usize,
+        fmt: AudioFormatInfo,
+        is_silent: bool,
+    ) -> usize {
+        if num_frames == 0 || !fmt.is_valid() {
+            return 0;
+        }
+        if !self.try_enter_writer() {
+            return 0;
+        }
+        self.sample_rate.store(fmt.sample_rate, Ordering::Release);
+        self.source_channels
+            .store(u32::from(fmt.channels), Ordering::Release);
+
+        let mut w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.read_idx.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r) as usize;
+        let free = AUDIO_TAP_RING_CAP.saturating_sub(used);
+        let to_write = num_frames.min(free);
+        if to_write == 0 {
+            self.writer_busy.store(false, Ordering::Release);
+            return 0;
+        }
+
+        if is_silent || raw.is_none() {
+            for _ in 0..to_write {
+                self.frames[(w as usize) & AUDIO_TAP_RING_MASK].store(0, Ordering::Relaxed);
+                w = w.wrapping_add(1);
+            }
+            self.write_idx.store(w, Ordering::Release);
+            self.writer_busy.store(false, Ordering::Release);
+            return to_write;
+        }
+
+        let Some(bytes) = raw else {
+            self.writer_busy.store(false, Ordering::Release);
+            return 0;
+        };
+        let block_align = fmt.block_align();
+        if block_align == 0 {
+            self.writer_busy.store(false, Ordering::Release);
+            return 0;
+        }
+        let avail_frames = (bytes.len() / block_align).min(to_write);
+        let ch = fmt.channels as usize;
+
+        for i in 0..avail_frames {
+            let base = i * block_align;
+            let (l, r_sample) =
+                decode_frame_to_stereo_i16(&bytes[base..base + block_align], ch, fmt);
+            self.frames[(w as usize) & AUDIO_TAP_RING_MASK]
+                .store(Self::pack_stereo(l, r_sample), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+
+        self.write_idx.store(w, Ordering::Release);
+        self.writer_busy.store(false, Ordering::Release);
+        avail_frames
+    }
+
+    /// Pops up to `max_frames` stereo `i16` samples into `out_interleaved`.
+    pub fn pop_stereo_i16(&self, out_interleaved: &mut Vec<i16>, max_frames: usize) -> usize {
+        out_interleaved.clear();
+        if max_frames == 0 {
+            return 0;
+        }
+        let mut r = self.read_idx.load(Ordering::Relaxed);
+        let w = self.write_idx.load(Ordering::Acquire);
+        let avail = (w.wrapping_sub(r) as usize).min(AUDIO_TAP_RING_CAP);
+        let count = avail.min(max_frames);
+        if count == 0 {
+            return 0;
+        }
+        if out_interleaved.capacity() < count * 2 {
+            out_interleaved.reserve(count * 2 - out_interleaved.len());
+        }
+        for _ in 0..count {
+            let packed = self.frames[(r as usize) & AUDIO_TAP_RING_MASK].load(Ordering::Relaxed);
+            let (l, r_sample) = Self::unpack_stereo(packed);
+            out_interleaved.push(l);
+            out_interleaved.push(r_sample);
+            r = r.wrapping_add(1);
+        }
+        self.read_idx.store(r, Ordering::Release);
+        count
+    }
+}
+
+impl Default for LockFreeAudioTapRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn f32_to_i16(v: f32) -> i16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let clamped = v.clamp(-1.0, 1.0);
+    (clamped * 32767.0).round() as i16
+}
+
+#[inline]
+fn read_sample_f32(frame: &[u8], ch_idx: usize, fmt: AudioFormatInfo) -> f32 {
+    let bps = (fmt.bits_per_sample as usize) / 8;
+    let off = ch_idx * bps;
+    if off + bps > frame.len() {
+        return 0.0;
+    }
+    match (fmt.is_float, fmt.bits_per_sample) {
+        (true, 32) => {
+            let s =
+                f32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]);
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        (false, 16) => i16::from_le_bytes([frame[off], frame[off + 1]]) as f32 / 32768.0,
+        (false, 24) => {
+            let raw = (frame[off] as i32)
+                | ((frame[off + 1] as i32) << 8)
+                | ((frame[off + 2] as i8 as i32) << 16);
+            raw as f32 / 8_388_608.0
+        }
+        (false, 32) => {
+            let raw =
+                i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]);
+            (raw as f64 / 2_147_483_648.0) as f32
+        }
+        _ => 0.0,
+    }
+}
+
+#[inline]
+pub fn decode_frame_to_stereo_i16(frame: &[u8], ch: usize, fmt: AudioFormatInfo) -> (i16, i16) {
+    if !fmt.is_float && fmt.bits_per_sample == 16 {
+        if ch == 1 && frame.len() >= 2 {
+            let s = i16::from_le_bytes([frame[0], frame[1]]);
+            return (s, s);
+        }
+        if ch == 2 && frame.len() >= 4 {
+            let l = i16::from_le_bytes([frame[0], frame[1]]);
+            let r = i16::from_le_bytes([frame[2], frame[3]]);
+            return (l, r);
+        }
+    }
+    if ch == 1 {
+        let s = f32_to_i16(read_sample_f32(frame, 0, fmt));
+        return (s, s);
+    }
+    if ch == 2 {
+        let l = f32_to_i16(read_sample_f32(frame, 0, fmt));
+        let r = f32_to_i16(read_sample_f32(frame, 1, fmt));
+        return (l, r);
+    }
+    let fl = read_sample_f32(frame, 0, fmt);
+    let fr = read_sample_f32(frame, 1, fmt);
+    let fc = if ch >= 3 {
+        read_sample_f32(frame, 2, fmt)
+    } else {
+        0.0
+    };
+    let sl = if ch >= 5 {
+        read_sample_f32(frame, 4, fmt)
+    } else {
+        0.0
+    };
+    let sr = if ch >= 6 {
+        read_sample_f32(frame, 5, fmt)
+    } else {
+        0.0
+    };
+    let l = fl + fc * core::f32::consts::FRAC_1_SQRT_2 + sl * 0.5;
+    let r = fr + fc * core::f32::consts::FRAC_1_SQRT_2 + sr * 0.5;
+    (f32_to_i16(l), f32_to_i16(r))
+}
+
+/// Zero-fills a WASAPI render buffer slice in place to guarantee physical host speaker silence.
+#[inline]
+pub fn zero_render_buffer(buf: &mut [u8]) {
+    buf.fill(0);
+}
+
+/// Builds a `KAUD` v1 UDP datagram into a reusable byte buffer.
+pub fn encode_kaud_v1_into(
+    out: &mut Vec<u8>,
+    sample_rate: u32,
+    sequence: u32,
+    local_muted: bool,
+    pcm_stereo_i16: &[i16],
+) {
+    out.clear();
+    let needed = KAUD_HEADER_LEN + pcm_stereo_i16.len() * 2;
+    if out.capacity() < needed {
+        out.reserve(needed - out.len());
+    }
+    let mut flags = KAUD_FLAG_DLL_TAP;
+    if local_muted {
+        flags |= KAUD_FLAG_LOCAL_MUTED;
+    }
+    out.extend_from_slice(&KAUD_MAGIC);
+    out.push(KAUD_VERSION);
+    out.push(2); // stereo
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    for &s in pcm_stereo_i16 {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms, non_camel_case_types)]
+#[cfg_attr(test, allow(dead_code, unused_imports))]
+pub mod win_wasapi {
+    use super::*;
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ops::Deref;
+    use core::ptr::{null, null_mut};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use minhook::MinHook;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::time::Duration;
+    use virt_input_protocol::audio::{
+        AudioTapSharedState, KAUD_DEFAULT_PORT, audio_shm_name_with_prefix,
+    };
+
+    type HRESULT = i32;
+    type HANDLE = isize;
+    type BOOL = i32;
+    type DWORD = u32;
+
+    const S_OK: HRESULT = 0;
+    const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32 as i32;
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const E_RENDER: i32 = 0;
+    const E_CONSOLE: i32 = 0;
+    const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+    const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const FILE_MAP_ALL_ACCESS: DWORD = 0x000F_001F;
+    /// Sanity cap on a single WASAPI render buffer slice (16 MiB).
+    const MAX_RENDER_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct GUID {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+
+    const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
+        GUID { d1, d2, d3, d4 }
+    }
+
+    const CLSID_MM_DEVICE_ENUMERATOR: GUID = guid(
+        0xBCDE_0395,
+        0xE52F,
+        0x467C,
+        [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    );
+    const IID_IMM_DEVICE_ENUMERATOR: GUID = guid(
+        0xA956_64D2,
+        0x9614,
+        0x4F35,
+        [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    );
+    const IID_IAUDIO_CLIENT: GUID = guid(
+        0x1CB9_AD4C,
+        0xDBFA,
+        0x4C32,
+        [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+    );
+    const IID_IAUDIO_RENDER_CLIENT: GUID = guid(
+        0xF294_ACFC,
+        0x3146,
+        0x4483,
+        [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
+    );
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = guid(
+        0x0000_0003,
+        0x0000,
+        0x0010,
+        [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    );
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WAVEFORMATEX {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WAVEFORMATEXTENSIBLE {
+        format: WAVEFORMATEX,
+        w_valid_bits_per_sample: u16,
+        dw_channel_mask: u32,
+        sub_format: GUID,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenFileMappingW(
+            dw_desired_access: DWORD,
+            b_inherit_handle: BOOL,
+            lp_name: *const u16,
+        ) -> HANDLE;
+        fn MapViewOfFile(
+            h_file_mapping_object: HANDLE,
+            dw_desired_access: DWORD,
+            dw_file_offset_high: DWORD,
+            dw_file_offset_low: DWORD,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(lp_base_address: *const c_void) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn Sleep(dw_milliseconds: DWORD);
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> HRESULT;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const GUID,
+            outer: *mut c_void,
+            cls_context: u32,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+    type FnGetDefaultEndpoint =
+        unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT;
+    type FnActivate = unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    type FnGetMixFormat = unsafe extern "system" fn(*mut c_void, *mut *mut WAVEFORMATEX) -> HRESULT;
+    type FnInitialize = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        i64,
+        i64,
+        *const WAVEFORMATEX,
+        *const GUID,
+    ) -> HRESULT;
+    type FnGetService =
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type FnGetBuffer = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> HRESULT;
+    type FnReleaseBuffer = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+
+    const SLOT_RELEASE: usize = 2;
+    const SLOT_ENUM_GET_DEFAULT_ENDPOINT: usize = 4;
+    const SLOT_DEVICE_ACTIVATE: usize = 3;
+    const SLOT_CLIENT_INITIALIZE: usize = 3;
+    const SLOT_CLIENT_GET_MIX_FORMAT: usize = 8;
+    const SLOT_CLIENT_GET_SERVICE: usize = 14;
+    const SLOT_RENDER_GET_BUFFER: usize = 3;
+    const SLOT_RENDER_RELEASE_BUFFER: usize = 4;
+
+    pub(crate) const MAX_TRACKED_CLIENTS: usize = 32;
+
+    struct ClientFormatSlot {
+        ptr: AtomicUsize,
+        last_used_seq: AtomicU64,
+        sample_rate: AtomicU32,
+        channels: AtomicU32,
+        bits_per_sample: AtomicU32,
+        is_float: AtomicU32,
+    }
+
+    impl ClientFormatSlot {
+        const fn empty() -> Self {
+            Self {
+                ptr: AtomicUsize::new(0),
+                last_used_seq: AtomicU64::new(0),
+                sample_rate: AtomicU32::new(48_000),
+                channels: AtomicU32::new(2),
+                bits_per_sample: AtomicU32::new(32),
+                is_float: AtomicU32::new(1),
+            }
+        }
+    }
+
+    pub(crate) struct RenderSlot {
+        pub(crate) client_ptr: AtomicUsize,
+        pub(crate) last_buf_ptr: AtomicUsize,
+        pub(crate) last_buf_frames: AtomicU32,
+        pub(crate) last_used_seq: AtomicU64,
+        pub(crate) sample_rate: AtomicU32,
+        pub(crate) channels: AtomicU32,
+        pub(crate) bits_per_sample: AtomicU32,
+        pub(crate) is_float: AtomicU32,
+    }
+
+    impl RenderSlot {
+        const fn empty() -> Self {
+            Self {
+                client_ptr: AtomicUsize::new(0),
+                last_buf_ptr: AtomicUsize::new(0),
+                last_buf_frames: AtomicU32::new(0),
+                last_used_seq: AtomicU64::new(0),
+                sample_rate: AtomicU32::new(48_000),
+                channels: AtomicU32::new(2),
+                bits_per_sample: AtomicU32::new(32),
+                is_float: AtomicU32::new(1),
+            }
+        }
+
+        fn store_format(&self, fmt: AudioFormatInfo) {
+            self.sample_rate.store(fmt.sample_rate, Ordering::Release);
+            self.channels
+                .store(u32::from(fmt.channels), Ordering::Release);
+            self.bits_per_sample
+                .store(u32::from(fmt.bits_per_sample), Ordering::Release);
+            self.is_float
+                .store(u32::from(fmt.is_float), Ordering::Release);
+        }
+    }
+
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY_CLIENT_SLOT: ClientFormatSlot = ClientFormatSlot::empty();
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY_RENDER_SLOT: RenderSlot = RenderSlot::empty();
+
+    static CLIENT_FORMATS: [ClientFormatSlot; MAX_TRACKED_CLIENTS] =
+        [EMPTY_CLIENT_SLOT; MAX_TRACKED_CLIENTS];
+    static RENDER_SLOTS: [RenderSlot; MAX_TRACKED_CLIENTS] =
+        [EMPTY_RENDER_SLOT; MAX_TRACKED_CLIENTS];
+    static SLOT_USE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    static DEFAULT_MIX_SR: AtomicU32 = AtomicU32::new(48_000);
+    static DEFAULT_MIX_CH: AtomicU32 = AtomicU32::new(2);
+    static DEFAULT_MIX_BITS: AtomicU32 = AtomicU32::new(32);
+    static DEFAULT_MIX_FLOAT: AtomicU32 = AtomicU32::new(1);
+
+    static AUDIO_RING: LockFreeAudioTapRing = LockFreeAudioTapRing::new();
+    static AUDIO_SHM_PTR: AtomicPtr<AudioTapSharedState> = AtomicPtr::new(null_mut());
+    static AUDIO_SHM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static AUDIO_SHM_CLOSING: AtomicBool = AtomicBool::new(false);
+    static AUDIO_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static SENDER_STARTED: AtomicBool = AtomicBool::new(false);
+
+    static ORIG_CLIENT_INIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ORIG_CLIENT_GET_SERVICE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ORIG_RENDER_GET_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ORIG_RENDER_RELEASE_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+    struct AudioShmGuard {
+        ptr: *const AudioTapSharedState,
+    }
+
+    impl Deref for AudioShmGuard {
+        type Target = AudioTapSharedState;
+
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: `AUDIO_IN_FLIGHT` is incremented with `SeqCst` before reading `AUDIO_SHM_PTR`
+            // and `shutdown_and_unmap` waits until `AUDIO_IN_FLIGHT == 0` after setting
+            // `AUDIO_SHM_CLOSING = true` before calling `UnmapViewOfFile`.
+            unsafe { &*self.ptr }
+        }
+    }
+
+    impl Drop for AudioShmGuard {
+        fn drop(&mut self) {
+            AUDIO_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn acquire_audio_shm_guard(require_enabled: bool) -> Option<AudioShmGuard> {
+        if AUDIO_SHM_CLOSING.load(Ordering::SeqCst) {
+            return None;
+        }
+        AUDIO_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if AUDIO_SHM_CLOSING.load(Ordering::SeqCst) {
+            AUDIO_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let ptr = AUDIO_SHM_PTR.load(Ordering::Acquire);
+        if ptr.is_null() {
+            AUDIO_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let guard = AudioShmGuard { ptr };
+        if !guard.is_valid() {
+            return None;
+        }
+        if require_enabled && guard.enabled.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn default_mix_format() -> AudioFormatInfo {
+        AudioFormatInfo {
+            sample_rate: DEFAULT_MIX_SR.load(Ordering::Acquire),
+            channels: DEFAULT_MIX_CH.load(Ordering::Acquire) as u16,
+            bits_per_sample: DEFAULT_MIX_BITS.load(Ordering::Acquire) as u16,
+            is_float: DEFAULT_MIX_FLOAT.load(Ordering::Acquire) != 0,
+        }
+    }
+
+    /// # Safety
+    /// `pwfx` must be null or point to a readable `WAVEFORMATEX` (and `WAVEFORMATEXTENSIBLE`
+    /// when `wFormatTag == WAVE_FORMAT_EXTENSIBLE && cbSize >= 22`).
+    unsafe fn parse_waveformat(pwfx: *const WAVEFORMATEX) -> Option<AudioFormatInfo> {
+        if pwfx.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `pwfx` points to a readable `WAVEFORMATEX`.
+        let wf = unsafe { core::ptr::read_unaligned(pwfx) };
+        let tag = wf.w_format_tag;
+        let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
+            true
+        } else if tag == WAVE_FORMAT_PCM {
+            false
+        } else if tag == WAVE_FORMAT_EXTENSIBLE && wf.cb_size >= 22 {
+            // SAFETY: `WAVE_FORMAT_EXTENSIBLE` with `cbSize >= 22` guarantees full extensible header.
+            let ext = unsafe { core::ptr::read_unaligned(pwfx as *const WAVEFORMATEXTENSIBLE) };
+            let sub = ext.sub_format;
+            sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        } else {
+            return None;
+        };
+        let info = AudioFormatInfo {
+            sample_rate: wf.n_samples_per_sec,
+            channels: wf.n_channels,
+            bits_per_sample: wf.w_bits_per_sample,
+            is_float,
+        };
+        info.is_valid().then_some(info)
+    }
+
+    fn record_client_format(audio_client: usize, fmt: AudioFormatInfo) {
+        if audio_client == 0 {
+            return;
+        }
+        let seq = SLOT_USE_SEQ.fetch_add(1, Ordering::Relaxed);
+        for slot in &CLIENT_FORMATS {
+            let cur = slot.ptr.load(Ordering::Acquire);
+            if cur == audio_client
+                || (cur == 0
+                    && slot
+                        .ptr
+                        .compare_exchange(0, audio_client, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok())
+            {
+                slot.last_used_seq.store(seq, Ordering::Relaxed);
+                slot.sample_rate.store(fmt.sample_rate, Ordering::Release);
+                slot.channels
+                    .store(u32::from(fmt.channels), Ordering::Release);
+                slot.bits_per_sample
+                    .store(u32::from(fmt.bits_per_sample), Ordering::Release);
+                slot.is_float
+                    .store(u32::from(fmt.is_float), Ordering::Release);
+                return;
+            }
+        }
+        // Evict least-recently-used client format slot via CAS.
+        if let Some((best_idx, _)) = CLIENT_FORMATS
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_used_seq.load(Ordering::Relaxed))
+        {
+            let slot = &CLIENT_FORMATS[best_idx];
+            slot.ptr.store(audio_client, Ordering::Release);
+            slot.last_used_seq.store(seq, Ordering::Relaxed);
+            slot.sample_rate.store(fmt.sample_rate, Ordering::Release);
+            slot.channels
+                .store(u32::from(fmt.channels), Ordering::Release);
+            slot.bits_per_sample
+                .store(u32::from(fmt.bits_per_sample), Ordering::Release);
+            slot.is_float
+                .store(u32::from(fmt.is_float), Ordering::Release);
+        }
+    }
+
+    fn lookup_client_format(audio_client: usize) -> AudioFormatInfo {
+        for slot in &CLIENT_FORMATS {
+            if slot.ptr.load(Ordering::Acquire) == audio_client {
+                let info = AudioFormatInfo {
+                    sample_rate: slot.sample_rate.load(Ordering::Acquire),
+                    channels: slot.channels.load(Ordering::Acquire) as u16,
+                    bits_per_sample: slot.bits_per_sample.load(Ordering::Acquire) as u16,
+                    is_float: slot.is_float.load(Ordering::Acquire) != 0,
+                };
+                if info.is_valid() {
+                    return info;
+                }
+            }
+        }
+        default_mix_format()
+    }
+
+    /// Safely binds `render_client` to a [`RenderSlot`].
+    ///
+    /// When all `MAX_TRACKED_CLIENTS` slots are occupied, evicts ONLY the least-recently-used
+    /// **idle** slot (`last_buf_ptr == 0`) via CAS so an in-flight `GetBuffer`..`ReleaseBuffer`
+    /// buffer pointer or format is never clobbered. Returns `None` if every slot has an active
+    /// in-flight buffer.
+    pub(crate) fn bind_render_slot_in(
+        slots: &[RenderSlot],
+        render_client: usize,
+        fmt_override: Option<AudioFormatInfo>,
+    ) -> Option<&RenderSlot> {
+        if render_client == 0 {
+            return None;
+        }
+        let seq = SLOT_USE_SEQ.fetch_add(1, Ordering::Relaxed);
+        for slot in slots {
+            if slot.client_ptr.load(Ordering::Acquire) == render_client {
+                slot.last_used_seq.store(seq, Ordering::Relaxed);
+                if let Some(fmt) = fmt_override {
+                    slot.store_format(fmt);
+                }
+                return Some(slot);
+            }
+        }
+        let fmt = fmt_override.unwrap_or_else(default_mix_format);
+        for slot in slots {
+            if slot
+                .client_ptr
+                .compare_exchange(0, render_client, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                slot.last_buf_ptr.store(0, Ordering::Release);
+                slot.last_buf_frames.store(0, Ordering::Release);
+                slot.last_used_seq.store(seq, Ordering::Relaxed);
+                slot.store_format(fmt);
+                return Some(slot);
+            }
+        }
+        // Table full: evict the least-recently-used IDLE slot (no pending GetBuffer pointer).
+        for _attempt in 0..4 {
+            let candidate = slots
+                .iter()
+                .filter(|s| s.last_buf_ptr.load(Ordering::Acquire) == 0)
+                .min_by_key(|s| s.last_used_seq.load(Ordering::Relaxed));
+            let slot = candidate?;
+            let prev_client = slot.client_ptr.load(Ordering::Acquire);
+            if slot.last_buf_ptr.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            if slot
+                .client_ptr
+                .compare_exchange(
+                    prev_client,
+                    render_client,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                slot.last_buf_ptr.store(0, Ordering::Release);
+                slot.last_buf_frames.store(0, Ordering::Release);
+                slot.last_used_seq.store(seq, Ordering::Relaxed);
+                slot.store_format(fmt);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn bind_render_slot(
+        render_client: usize,
+        fmt_override: Option<AudioFormatInfo>,
+    ) -> Option<&'static RenderSlot> {
+        bind_render_slot_in(&RENDER_SLOTS, render_client, fmt_override)
+    }
+
+    unsafe extern "system" fn detour_client_initialize(
+        this: *mut c_void,
+        share_mode: u32,
+        stream_flags: u32,
+        hns_buf_dur: i64,
+        hns_periodicity: i64,
+        p_format: *const WAVEFORMATEX,
+        audio_session_guid: *const GUID,
+    ) -> HRESULT {
+        let orig = ORIG_CLIENT_INIT.load(Ordering::Acquire);
+        if orig.is_null() {
+            return -1;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IAudioClient::Initialize`'s ABI.
+        let f: FnInitialize = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding original COM arguments unchanged.
+        let hr = unsafe {
+            f(
+                this,
+                share_mode,
+                stream_flags,
+                hns_buf_dur,
+                hns_periodicity,
+                p_format,
+                audio_session_guid,
+            )
+        };
+        if hr >= 0 {
+            // SAFETY: On successful `Initialize`, `p_format` was validated by WASAPI.
+            if let Some(fmt) = unsafe { parse_waveformat(p_format) } {
+                record_client_format(this as usize, fmt);
+            }
+        }
+        hr
+    }
+
+    unsafe extern "system" fn detour_client_get_service(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let orig = ORIG_CLIENT_GET_SERVICE.load(Ordering::Acquire);
+        if orig.is_null() {
+            return -1;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IAudioClient::GetService`'s ABI.
+        let f: FnGetService = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding original COM arguments unchanged.
+        let hr = unsafe { f(this, riid, ppv) };
+        if hr >= 0 && !riid.is_null() && !ppv.is_null() {
+            // SAFETY: Both `riid` and `ppv` are non-null and validated by succeeded `GetService`.
+            let (id, render_ptr) = unsafe { (*riid, *ppv as usize) };
+            if id == IID_IAUDIO_RENDER_CLIENT {
+                let fmt = lookup_client_format(this as usize);
+                let _ = bind_render_slot(render_ptr, Some(fmt));
+            }
+        }
+        hr
+    }
+
+    unsafe extern "system" fn detour_render_get_buffer(
+        this: *mut c_void,
+        num_frames_requested: u32,
+        pp_data: *mut *mut u8,
+    ) -> HRESULT {
+        let orig = ORIG_RENDER_GET_BUFFER.load(Ordering::Acquire);
+        if orig.is_null() {
+            return -1;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IAudioRenderClient::GetBuffer`'s ABI.
+        let f: FnGetBuffer = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding original COM arguments unchanged.
+        let hr = unsafe { f(this, num_frames_requested, pp_data) };
+        if hr >= 0 && !pp_data.is_null() && acquire_audio_shm_guard(true).is_some() {
+            // SAFETY: `pp_data` is non-null and populated by succeeded `GetBuffer`.
+            let data_ptr = unsafe { *pp_data } as usize;
+            if data_ptr != 0
+                && let Some(slot) = bind_render_slot(this as usize, None)
+            {
+                slot.last_buf_frames
+                    .store(num_frames_requested, Ordering::Release);
+                slot.last_buf_ptr.store(data_ptr, Ordering::Release);
+            }
+        }
+        hr
+    }
+
+    unsafe extern "system" fn detour_render_release_buffer(
+        this: *mut c_void,
+        num_frames_written: u32,
+        dw_flags: u32,
+    ) -> HRESULT {
+        let mut out_flags = dw_flags;
+        if let Some(shm) = acquire_audio_shm_guard(true)
+            && num_frames_written > 0
+            && let Some(slot) = bind_render_slot(this as usize, None)
+        {
+            let buf_ptr = slot.last_buf_ptr.swap(0, Ordering::AcqRel);
+            let max_frames = slot.last_buf_frames.load(Ordering::Acquire);
+            let actual_frames = num_frames_written.min(max_frames) as usize;
+            if buf_ptr != 0 && actual_frames > 0 {
+                let fmt = AudioFormatInfo {
+                    sample_rate: slot.sample_rate.load(Ordering::Acquire),
+                    channels: slot.channels.load(Ordering::Acquire) as u16,
+                    bits_per_sample: slot.bits_per_sample.load(Ordering::Acquire) as u16,
+                    is_float: slot.is_float.load(Ordering::Acquire) != 0,
+                };
+                if fmt.is_valid()
+                    && let Some(byte_len) = actual_frames.checked_mul(fmt.block_align())
+                    && byte_len > 0
+                    && byte_len <= MAX_RENDER_BUFFER_BYTES
+                {
+                    let is_silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    // SAFETY: `buf_ptr` was returned by `IAudioRenderClient::GetBuffer(max_frames)`
+                    // for this exact `this` client, `actual_frames <= max_frames`, `byte_len`
+                    // passed checked multiplication and sanity bounds, and WASAPI guarantees the
+                    // buffer remains exclusively writable until original `ReleaseBuffer` runs.
+                    let buf_slice =
+                        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len) };
+                    let pushed = AUDIO_RING.push_wasapi_pcm(
+                        if is_silent { None } else { Some(buf_slice) },
+                        actual_frames,
+                        fmt,
+                        is_silent,
+                    );
+                    if pushed > 0 {
+                        shm.frames_captured
+                            .fetch_add(pushed as u64, Ordering::Relaxed);
+                        shm.sample_rate.store(fmt.sample_rate, Ordering::Relaxed);
+                        shm.channels
+                            .store(u32::from(fmt.channels), Ordering::Relaxed);
+                    }
+                    if shm.mute_local_speaker.load(Ordering::Acquire) == 1 {
+                        zero_render_buffer(buf_slice);
+                        out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+                        shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        let orig = ORIG_RENDER_RELEASE_BUFFER.load(Ordering::Acquire);
+        if orig.is_null() {
+            return S_OK;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IAudioRenderClient::ReleaseBuffer`.
+        let f: FnReleaseBuffer = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding COM arguments (with optional `SILENT` flag).
+        unsafe { f(this, num_frames_written, out_flags) }
+    }
+
+    /// # Safety
+    /// `obj` must point to a valid COM object whose vtable has at least `slot + 1` entries.
+    unsafe fn vtable_fn(obj: *mut c_void, slot: usize) -> *mut c_void {
+        // SAFETY: COM objects begin with a pointer to their vtable pointer array.
+        unsafe {
+            let vtbl = *(obj as *const *const *mut c_void);
+            *vtbl.add(slot)
+        }
+    }
+
+    /// # Safety
+    /// `obj` must be null or a valid COM `IUnknown` pointer.
+    unsafe fn release_com(obj: *mut c_void) {
+        if !obj.is_null() {
+            // SAFETY: `IUnknown::Release` is always vtable slot 2.
+            let f: FnRelease = unsafe { core::mem::transmute(vtable_fn(obj, SLOT_RELEASE)) };
+            // SAFETY: Releasing owned COM interface reference.
+            unsafe { f(obj) };
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    /// Ensures the separate `Local\VirtInputAudio_<pid>` mapping is opened if the host created it,
+    /// installs WASAPI MinHook detours once, and spawns the sender thread.
+    ///
+    /// Safe to call repeatedly (e.g. on host re-attach). Returns `true` when WASAPI hooks are
+    /// active.
+    pub fn ensure_audio_tap_attached(
+        prefix: &str,
+        pid: u32,
+        stop_flag: &'static AtomicBool,
+    ) -> bool {
+        if AUDIO_SHM_CLOSING.load(Ordering::SeqCst) {
+            return false;
+        }
+        if AUDIO_SHM_PTR.load(Ordering::Acquire).is_null() {
+            let name_w = to_wide_null(&audio_shm_name_with_prefix(prefix, pid));
+            // SAFETY: `name_w` is NUL-terminated UTF-16 passed to `OpenFileMappingW`.
+            let h_map = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_w.as_ptr()) };
+            if h_map != 0 {
+                // SAFETY: `h_map` is a valid mapping handle; size matches `AudioTapSharedState`.
+                let view = unsafe {
+                    MapViewOfFile(
+                        h_map,
+                        FILE_MAP_ALL_ACCESS,
+                        0,
+                        0,
+                        size_of::<AudioTapSharedState>(),
+                    )
+                };
+                if view.is_null() {
+                    // SAFETY: Closing unused handle on map failure.
+                    unsafe { CloseHandle(h_map) };
+                } else {
+                    AUDIO_SHM_HANDLE.store(h_map as usize, Ordering::Release);
+                    AUDIO_SHM_PTR.store(view as *mut AudioTapSharedState, Ordering::Release);
+                }
+            }
+        }
+
+        let Some(shm) = acquire_audio_shm_guard(false) else {
+            return false;
+        };
+
+        let installed = if HOOKS_INSTALLED.load(Ordering::Acquire) {
+            true
+        } else {
+            install_wasapi_hooks()
+        };
+
+        if installed {
+            shm.active.store(1, Ordering::Release);
+            shm.sample_rate
+                .store(DEFAULT_MIX_SR.load(Ordering::Acquire), Ordering::Relaxed);
+            shm.channels
+                .store(DEFAULT_MIX_CH.load(Ordering::Acquire), Ordering::Relaxed);
+            spawn_sender_thread(stop_flag);
+        }
+        installed
+    }
+
+    fn install_wasapi_hooks() -> bool {
+        if HOOKS_INSTALLED.load(Ordering::Acquire) {
+            return true;
+        }
+
+        // SAFETY: Standard COM MTA initialization on worker thread.
+        let hr_com = unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
+        let should_uninit = hr_com >= 0;
+        if hr_com < 0 && hr_com != RPC_E_CHANGED_MODE {
+            return false;
+        }
+
+        let mut enumerator: *mut c_void = null_mut();
+        let mut device: *mut c_void = null_mut();
+        let mut client: *mut c_void = null_mut();
+        let mut render: *mut c_void = null_mut();
+        let mut pwfx: *mut WAVEFORMATEX = null_mut();
+
+        let mut init_fn: *mut c_void = null_mut();
+        let mut get_svc_fn: *mut c_void = null_mut();
+        let mut get_buf_fn: *mut c_void = null_mut();
+        let mut rel_buf_fn: *mut c_void = null_mut();
+
+        let probed = (|| -> bool {
+            // SAFETY: Creating standard `MMDeviceEnumerator` COM object with valid GUID pointers.
+            let hr = unsafe {
+                CoCreateInstance(
+                    &CLSID_MM_DEVICE_ENUMERATOR,
+                    null_mut(),
+                    CLSCTX_ALL,
+                    &IID_IMM_DEVICE_ENUMERATOR,
+                    &mut enumerator,
+                )
+            };
+            if hr < 0 || enumerator.is_null() {
+                return false;
+            }
+            // SAFETY: `IMMDeviceEnumerator::GetDefaultAudioEndpoint` is vtable slot 4.
+            let get_def: FnGetDefaultEndpoint = unsafe {
+                core::mem::transmute(vtable_fn(enumerator, SLOT_ENUM_GET_DEFAULT_ENDPOINT))
+            };
+            // SAFETY: Valid COM pointer and output pointer.
+            if unsafe { get_def(enumerator, E_RENDER, E_CONSOLE, &mut device) } < 0
+                || device.is_null()
+            {
+                return false;
+            }
+            // SAFETY: `IMMDevice::Activate` is vtable slot 3.
+            let activate: FnActivate =
+                unsafe { core::mem::transmute(vtable_fn(device, SLOT_DEVICE_ACTIVATE)) };
+            // SAFETY: Activating `IAudioClient` on valid `IMMDevice`.
+            if unsafe {
+                activate(
+                    device,
+                    &IID_IAUDIO_CLIENT,
+                    CLSCTX_ALL,
+                    null_mut(),
+                    &mut client,
+                )
+            } < 0
+                || client.is_null()
+            {
+                return false;
+            }
+            // SAFETY: `IAudioClient::GetMixFormat` is vtable slot 8.
+            let get_mix: FnGetMixFormat =
+                unsafe { core::mem::transmute(vtable_fn(client, SLOT_CLIENT_GET_MIX_FORMAT)) };
+            // SAFETY: Retrieving shared mix format allocated by COM task allocator.
+            if unsafe { get_mix(client, &mut pwfx) } < 0 || pwfx.is_null() {
+                return false;
+            }
+            // SAFETY: `pwfx` is non-null and populated by succeeded `GetMixFormat`.
+            if let Some(fmt) = unsafe { parse_waveformat(pwfx) } {
+                DEFAULT_MIX_SR.store(fmt.sample_rate, Ordering::Release);
+                DEFAULT_MIX_CH.store(u32::from(fmt.channels), Ordering::Release);
+                DEFAULT_MIX_BITS.store(u32::from(fmt.bits_per_sample), Ordering::Release);
+                DEFAULT_MIX_FLOAT.store(u32::from(fmt.is_float), Ordering::Release);
+            }
+            // SAFETY: `IAudioClient::Initialize` is vtable slot 3.
+            let init: FnInitialize =
+                unsafe { core::mem::transmute(vtable_fn(client, SLOT_CLIENT_INITIALIZE)) };
+            // SAFETY: Initializing temporary dummy `IAudioClient` to query `IAudioRenderClient`.
+            if unsafe {
+                init(
+                    client,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    200_000,
+                    0,
+                    pwfx,
+                    null(),
+                )
+            } < 0
+            {
+                return false;
+            }
+            // SAFETY: `IAudioClient::GetService` is vtable slot 14.
+            let get_svc: FnGetService =
+                unsafe { core::mem::transmute(vtable_fn(client, SLOT_CLIENT_GET_SERVICE)) };
+            // SAFETY: Retrieving dummy `IAudioRenderClient` to inspect its vtable.
+            if unsafe { get_svc(client, &IID_IAUDIO_RENDER_CLIENT, &mut render) } < 0
+                || render.is_null()
+            {
+                return false;
+            }
+
+            // SAFETY: All COM interfaces succeeded above and remain alive until after this block.
+            unsafe {
+                init_fn = vtable_fn(client, SLOT_CLIENT_INITIALIZE);
+                get_svc_fn = vtable_fn(client, SLOT_CLIENT_GET_SERVICE);
+                get_buf_fn = vtable_fn(render, SLOT_RENDER_GET_BUFFER);
+                rel_buf_fn = vtable_fn(render, SLOT_RENDER_RELEASE_BUFFER);
+            }
+            !get_buf_fn.is_null() && !rel_buf_fn.is_null()
+        })();
+
+        // SAFETY: Always release temporary COM objects BEFORE enabling MinHook detours.
+        unsafe {
+            if !pwfx.is_null() {
+                CoTaskMemFree(pwfx as *mut c_void);
+            }
+            release_com(render);
+            release_com(client);
+            release_com(device);
+            release_com(enumerator);
+            if should_uninit {
+                CoUninitialize();
+            }
+        }
+
+        if !probed {
+            return false;
+        }
+
+        let mut ok_render = false;
+        // SAFETY: Target addresses were extracted directly from live `AudioSes.dll` COM vtables
+        // and each detour signature matches its COM method ABI identically.
+        unsafe {
+            if !init_fn.is_null()
+                && let Ok(orig) =
+                    MinHook::create_hook(init_fn, detour_client_initialize as *mut c_void)
+            {
+                ORIG_CLIENT_INIT.store(orig, Ordering::Release);
+            }
+            if !get_svc_fn.is_null()
+                && let Ok(orig) =
+                    MinHook::create_hook(get_svc_fn, detour_client_get_service as *mut c_void)
+            {
+                ORIG_CLIENT_GET_SERVICE.store(orig, Ordering::Release);
+            }
+            if let Ok(orig_gb) =
+                MinHook::create_hook(get_buf_fn, detour_render_get_buffer as *mut c_void)
+                && let Ok(orig_rb) =
+                    MinHook::create_hook(rel_buf_fn, detour_render_release_buffer as *mut c_void)
+            {
+                ORIG_RENDER_GET_BUFFER.store(orig_gb, Ordering::Release);
+                ORIG_RENDER_RELEASE_BUFFER.store(orig_rb, Ordering::Release);
+                let _ = MinHook::enable_all_hooks();
+                ok_render = true;
+            }
+        }
+
+        if ok_render {
+            HOOKS_INSTALLED.store(true, Ordering::Release);
+        }
+        ok_render
+    }
+
+    fn spawn_sender_thread(stop_flag: &'static AtomicBool) {
+        if SENDER_STARTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("virt-input-kaud-tap".to_string())
+            .spawn(move || {
+                sender_loop(stop_flag);
+                SENDER_STARTED.store(false, Ordering::Release);
+            });
+    }
+
+    /// Safely drains all in-flight audio detours before unmapping the audio shared-memory view.
+    pub fn shutdown_and_unmap() {
+        if let Some(shm) = acquire_audio_shm_guard(false) {
+            shm.active.store(0, Ordering::Release);
+        }
+        AUDIO_SHM_CLOSING.store(true, Ordering::SeqCst);
+        let view = AUDIO_SHM_PTR.swap(null_mut(), Ordering::SeqCst);
+        let h_map = AUDIO_SHM_HANDLE.swap(0, Ordering::SeqCst) as HANDLE;
+        AUDIO_RING.clear();
+
+        // Wait until no audio detour holds an active `AudioShmGuard` before unmapping.
+        let mut drained = false;
+        for _ in 0..100 {
+            if AUDIO_IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+                drained = true;
+                break;
+            }
+            // SAFETY: Short yield wait during DLL shutdown.
+            unsafe { Sleep(5) };
+        }
+        if drained {
+            if !view.is_null() {
+                // SAFETY: `AUDIO_SHM_PTR` is null and `AUDIO_IN_FLIGHT == 0`, so no reference exists.
+                unsafe { UnmapViewOfFile(view as *const c_void) };
+            }
+            if h_map != 0 {
+                // SAFETY: Closing owned file-mapping handle after view unmap.
+                unsafe { CloseHandle(h_map) };
+            }
+        }
+    }
+
+    fn sender_loop(stop_flag: &'static AtomicBool) {
+        let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let _ = sock.set_nonblocking(true);
+
+        let mut pcm_scratch: Vec<i16> = Vec::with_capacity(KAUD_FRAMES_PER_PACKET * 2);
+        let mut pkt_scratch: Vec<u8> =
+            Vec::with_capacity(KAUD_HEADER_LEN + KAUD_FRAMES_PER_PACKET * 4);
+        let mut seq: u32 = 0;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let Some(shm) = acquire_audio_shm_guard(true) else {
+                AUDIO_RING.clear();
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            };
+            let avail = AUDIO_RING.available_frames();
+            if avail < KAUD_FRAMES_PER_PACKET / 2 {
+                drop(shm);
+                std::thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            let port_raw = shm.kaud_port.load(Ordering::Acquire);
+            let port = if (1..=65535).contains(&port_raw) {
+                port_raw as u16
+            } else {
+                KAUD_DEFAULT_PORT
+            };
+            let dst = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            let local_muted = shm.mute_local_speaker.load(Ordering::Acquire) == 1;
+            let sr = AUDIO_RING.sample_rate();
+
+            while !stop_flag.load(Ordering::Acquire) {
+                let popped = AUDIO_RING.pop_stereo_i16(&mut pcm_scratch, KAUD_FRAMES_PER_PACKET);
+                if popped == 0 {
+                    break;
+                }
+                encode_kaud_v1_into(&mut pkt_scratch, sr, seq, local_muted, &pcm_scratch);
+                seq = seq.wrapping_add(1);
+                if sock.send_to(&pkt_scratch, dst).is_ok() {
+                    shm.packets_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_converts_f32_i16_multichannel_and_encodes_kaud_v1() {
+        let ring = LockFreeAudioTapRing::new();
+        let fmt_f32 = AudioFormatInfo::default_48k_f32_stereo();
+        let samples = [0.5f32, -0.5, 1.0, -1.0, 0.25, -0.25, f32::NAN, 2.0];
+        let mut raw = Vec::with_capacity(samples.len() * 4);
+        for s in samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(ring.push_wasapi_pcm(Some(&raw), 4, fmt_f32, false), 4);
+        assert_eq!(ring.available_frames(), 4);
+
+        let mut out = Vec::new();
+        assert_eq!(ring.pop_stereo_i16(&mut out, 8), 4);
+        assert_eq!(out.len(), 8);
+        assert!((out[0] - 16384).abs() <= 2);
+        assert!((out[1] + 16384).abs() <= 2);
+        assert_eq!(out[2], 32767);
+        assert_eq!(out[3], -32767);
+        assert_eq!(out[6], 0, "NaN converts safely to 0");
+        assert_eq!(out[7], 32767, "overflow clamps safely to +32767");
+
+        let mut pkt = Vec::new();
+        encode_kaud_v1_into(&mut pkt, 48_000, 7, true, &out);
+        assert_eq!(&pkt[0..4], b"KAUD");
+        assert_eq!(pkt[4], 1);
+        assert_eq!(pkt[5], 2);
+        let flags = u16::from_le_bytes([pkt[6], pkt[7]]);
+        assert_ne!(flags & KAUD_FLAG_LOCAL_MUTED, 0);
+        assert_ne!(flags & KAUD_FLAG_DLL_TAP, 0);
+        assert_eq!(
+            u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]),
+            48_000
+        );
+        assert_eq!(u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]), 7);
+        assert_eq!(pkt.len(), KAUD_HEADER_LEN + out.len() * 2);
+
+        zero_render_buffer(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ring_buffer_handles_mono_i16_and_5_1_downmix_and_silent_flag() {
+        let ring = LockFreeAudioTapRing::new();
+        let fmt_mono = AudioFormatInfo {
+            sample_rate: 44_100,
+            channels: 1,
+            bits_per_sample: 16,
+            is_float: false,
+        };
+        let mut mono_raw = Vec::new();
+        for s in [12_000i16, -8_000i16] {
+            mono_raw.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(ring.push_wasapi_pcm(Some(&mono_raw), 2, fmt_mono, false), 2);
+        let mut out = Vec::new();
+        assert_eq!(ring.pop_stereo_i16(&mut out, 4), 2);
+        assert_eq!(out, vec![12_000, 12_000, -8_000, -8_000]);
+        assert_eq!(ring.sample_rate(), 44_100);
+
+        let fmt_51 = AudioFormatInfo {
+            sample_rate: 48_000,
+            channels: 6,
+            bits_per_sample: 32,
+            is_float: true,
+        };
+        let mut raw_51 = Vec::new();
+        for s in [0.2f32, 0.0, 0.4, 0.0, 0.2, 0.0] {
+            raw_51.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(ring.push_wasapi_pcm(Some(&raw_51), 1, fmt_51, false), 1);
+        assert_eq!(ring.pop_stereo_i16(&mut out, 4), 1);
+        assert!(out[0] > out[1] && out[1] > 5_000);
+
+        assert_eq!(ring.push_wasapi_pcm(Some(&raw_51), 3, fmt_51, true), 3);
+        assert_eq!(ring.pop_stereo_i16(&mut out, 4), 3);
+        assert!(out.iter().all(|&s| s == 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bind_render_slot_never_clobbers_active_in_flight_buffers() {
+        use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+        use win_wasapi::{RenderSlot, bind_render_slot_in};
+
+        let slots: Vec<RenderSlot> = (0..4)
+            .map(|_| RenderSlot {
+                client_ptr: AtomicUsize::new(0),
+                last_buf_ptr: AtomicUsize::new(0),
+                last_buf_frames: AtomicU32::new(0),
+                last_used_seq: AtomicU64::new(0),
+                sample_rate: AtomicU32::new(48_000),
+                channels: AtomicU32::new(2),
+                bits_per_sample: AtomicU32::new(32),
+                is_float: AtomicU32::new(1),
+            })
+            .collect();
+
+        // Fill all 4 slots and mark slots 0, 1, 3 as holding active in-flight GetBuffer pointers.
+        for i in 0..4usize {
+            let s = bind_render_slot_in(&slots, 0x1000 + i, None).expect("slot");
+            if i != 2 {
+                s.last_buf_ptr.store(0xDEAD_0000 + i, Ordering::Release);
+            }
+        }
+
+        // Binding a 5th client MUST evict only idle slot 2, NEVER touching slot 0/1/3!
+        let evicted = bind_render_slot_in(&slots, 0x2000, None).expect("idle slot 2 evicted");
+        assert_eq!(evicted.client_ptr.load(Ordering::Acquire), 0x2000);
+        assert_eq!(slots[0].client_ptr.load(Ordering::Acquire), 0x1000);
+        assert_eq!(slots[0].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0000);
+        assert_eq!(slots[1].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0001);
+        assert_eq!(slots[3].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0003);
+
+        // Once slot 2 also has an active buffer, a 6th client must safely return None.
+        slots[2].last_buf_ptr.store(0xDEAD_0002, Ordering::Release);
+        assert!(bind_render_slot_in(&slots, 0x3000, None).is_none());
+    }
+}

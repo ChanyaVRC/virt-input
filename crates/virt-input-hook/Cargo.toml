@@ -1,0 +1,21 @@
+[package]
+name = "virt-input-hook"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Generic isolated virtual input hook DLL for Windows (opt-in WASAPI KAUD audio tap feature)"
+
+[lib]
+name = "virt_input_hook"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasapi-audio-tap = []
+
+[dependencies]
+virt-input-protocol = { path = "../virt-input-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+minhook = "0.9"
