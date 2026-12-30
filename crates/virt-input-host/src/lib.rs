@@ -81,15 +81,23 @@ mod tests {
             );
         }
 
-        // Verify critical kernel/driver service names are probed by default.
-        for required_svc in ["vgk", "Randgrid", "npggsvc"] {
+        // Verify every probed kernel/driver service name is matched by `match_anticheat_name`
+        // (prevents space/separator mismatches like `"Denuvo Anti-Cheat"`).
+        assert_eq!(
+            guard::ANTICHEAT_SERVICE_NAMES.len(),
+            19,
+            "unexpected ANTICHEAT_SERVICE_NAMES length"
+        );
+        for required_svc in ["vgk", "Randgrid", "npggsvc", "Denuvo Anti-Cheat"] {
             assert!(
                 guard::ANTICHEAT_SERVICE_NAMES.contains(&required_svc),
                 "ANTICHEAT_SERVICE_NAMES must contain '{required_svc}'"
             );
+        }
+        for &svc in guard::ANTICHEAT_SERVICE_NAMES {
             assert!(
-                match_anticheat_name(required_svc).is_some(),
-                "match_anticheat_name must match service '{required_svc}'"
+                match_anticheat_name(svc).is_some(),
+                "match_anticheat_name must match probed service '{svc}'"
             );
         }
 
@@ -203,6 +211,49 @@ mod tests {
         assert_eq!(click[2].0.kind, EVT_MOUSE_DOWN);
         assert_eq!(click[3].0.kind, EVT_MOUSE_UP);
         assert_eq!(click[4].0.kind, EVT_KEY_UP);
+
+        // Right-side modifiers in `build_mouse_click_sequence` must match `key_scan_and_ext`.
+        let click_ext = build_mouse_click_sequence(
+            100,
+            200,
+            MouseButton::Right,
+            &[0xA3, 0xA1],
+            CoordSpace::Client,
+            TimingProfile::Instant,
+        );
+        assert_eq!(click_ext.len(), 7);
+        assert_eq!(
+            (
+                click_ext[0].0.arg0,
+                click_ext[0].0.arg1,
+                click_ext[0].0.arg2
+            ),
+            (0xA3, 0x1D, 1)
+        );
+        assert_eq!(
+            (
+                click_ext[1].0.arg0,
+                click_ext[1].0.arg1,
+                click_ext[1].0.arg2
+            ),
+            (0xA1, 0x36, 0)
+        );
+        assert_eq!(
+            (
+                click_ext[5].0.arg0,
+                click_ext[5].0.arg1,
+                click_ext[5].0.arg2
+            ),
+            (0xA1, 0x36, 0)
+        );
+        assert_eq!(
+            (
+                click_ext[6].0.arg0,
+                click_ext[6].0.arg1,
+                click_ext[6].0.arg2
+            ),
+            (0xA3, 0x1D, 1)
+        );
     }
 
     #[test]
@@ -390,5 +441,117 @@ mod tests {
             #[cfg(target_pointer_width = "32")]
             assert_eq!(self_arch, ProcessArch::X86);
         }
+    }
+
+    #[test]
+    fn scan_dir_for_anticheat_uses_bfs_so_root_indicators_beat_deep_asset_cap() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDirGuard(
+            std::env::temp_dir().join(format!("virt_input_bfs_cap_test_{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&root.0);
+        let assets = root.0.join("000_assets");
+        let deep_sub = assets.join("sub");
+        let eac_root = root.0.join("zzz_EasyAntiCheat");
+        std::fs::create_dir_all(&deep_sub).expect("create 000_assets/sub");
+        std::fs::create_dir_all(&eac_root).expect("create zzz_EasyAntiCheat");
+
+        // Populate 2,050 clean files inside depth-1 `000_assets/` (> MAX_DIR_SCAN_ENTRIES = 2,000).
+        for i in 0..2_050usize {
+            std::fs::write(assets.join(format!("f{i:04}.dat")), b"").expect("write asset stub");
+        }
+
+        // BFS must inspect depth-0 `zzz_EasyAntiCheat` BEFORE descending into `000_assets/`.
+        let found = scan_dir_for_anticheat(&root.0, 3)
+            .expect("BFS must find root-level EasyAntiCheat despite >2,000 files in 000_assets");
+        assert_eq!(found.source, "game_dir");
+        assert_eq!(found.indicator, "EasyAntiCheat");
+
+        // Remove the root indicator and place one at depth 2 beyond the 2,000-entry budget:
+        // BFS must still enforce the 2,000-entry cap (all 2,050+ depth-1 entries precede depth 2).
+        std::fs::remove_dir_all(&eac_root).expect("remove root EasyAntiCheat");
+        std::fs::write(deep_sub.join("EasyAntiCheat.dll"), b"").expect("write deep indicator");
+        assert!(
+            scan_dir_for_anticheat(&root.0, 3).is_none(),
+            "scan_dir_for_anticheat must enforce MAX_DIR_SCAN_ENTRIES cap"
+        );
+    }
+
+    #[test]
+    fn active_pid_claim_rejects_case_insensitive_duplicates_and_cleans_up_on_drop() {
+        let test_pid = 0x7FFF_1234;
+        let claim1 = session::ActivePidClaim::try_acquire(test_pid, "VirtInputClaimTest")
+            .expect("initial claim must succeed");
+
+        assert!(matches!(
+            session::ActivePidClaim::try_acquire(test_pid, "VirtInputClaimTest"),
+            Err(VirtInputError::ShmCreationFailed(_))
+        ));
+        assert!(matches!(
+            session::ActivePidClaim::try_acquire(test_pid, "virtinputclaimtest"),
+            Err(VirtInputError::ShmCreationFailed(_))
+        ));
+
+        let other_prefix = session::ActivePidClaim::try_acquire(test_pid, "OtherPrefixTest")
+            .expect("distinct prefix on same PID must succeed");
+        drop(other_prefix);
+
+        drop(claim1);
+        let mut claim2 = session::ActivePidClaim::try_acquire(test_pid, "VIRTINPUTCLAIMTEST")
+            .expect("re-acquire after Drop must succeed");
+        claim2.disarm();
+        drop(claim2);
+        assert!(matches!(
+            session::ActivePidClaim::try_acquire(test_pid, "virtinputclaimtest"),
+            Err(VirtInputError::ShmCreationFailed(_))
+        ));
+        session::release_active_pid(test_pid, "VirtInputClaimTest");
+        let _claim3 = session::ActivePidClaim::try_acquire(test_pid, "VirtInputClaimTest")
+            .expect("re-acquire after release_active_pid must succeed");
+    }
+
+    #[test]
+    fn pe_file_arch_validates_coff_machine_and_rejects_arm64() {
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let write_pe = |tag: &str, machine: u16, opt_magic: u16| -> TempFileGuard {
+            let mut img = vec![0u8; 0xA0];
+            img[0] = b'M';
+            img[1] = b'Z';
+            img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            img[0x80..0x84].copy_from_slice(b"PE\0\0");
+            img[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            img[0x80 + 24..0x80 + 26].copy_from_slice(&opt_magic.to_le_bytes());
+            let path = std::env::temp_dir().join(format!(
+                "virt_input_pe_arch_{}_{}.dll",
+                tag,
+                std::process::id()
+            ));
+            std::fs::write(&path, &img).expect("write synthetic PE");
+            TempFileGuard(path)
+        };
+
+        let x86 = write_pe("x86", 0x014C, 0x010B);
+        let x64 = write_pe("x64", 0x8664, 0x020B);
+        let arm64 = write_pe("arm64", 0xAA64, 0x020B);
+        let armnt = write_pe("armnt", 0x01C4, 0x010B);
+        let mismatch = write_pe("mismatch", 0x014C, 0x020B);
+
+        assert_eq!(win32::pe_file_arch(&x86.0), Some(ProcessArch::X86));
+        assert_eq!(win32::pe_file_arch(&x64.0), Some(ProcessArch::X64));
+        assert_eq!(win32::pe_file_arch(&arm64.0), None);
+        assert_eq!(win32::pe_file_arch(&armnt.0), None);
+        assert_eq!(win32::pe_file_arch(&mismatch.0), None);
     }
 }

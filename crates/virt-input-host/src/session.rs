@@ -25,19 +25,23 @@ fn active_pids() -> &'static Mutex<HashSet<(u32, String)>> {
     ACTIVE_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn release_active_pid(pid: u32, ipc_prefix: &str) {
+fn active_pid_key(pid: u32, ipc_prefix: &str) -> (u32, String) {
+    (pid, ipc_prefix.to_ascii_lowercase())
+}
+
+pub(crate) fn release_active_pid(pid: u32, ipc_prefix: &str) {
     let mut set = active_pids().lock().unwrap_or_else(|p| p.into_inner());
-    set.remove(&(pid, ipc_prefix.to_string()));
+    set.remove(&active_pid_key(pid, ipc_prefix));
 }
 
 /// RAII claim held during `VirtInputSession::attach` until handed off to the constructed session.
-struct ActivePidClaim {
+pub(crate) struct ActivePidClaim {
     key: Option<(u32, String)>,
 }
 
 impl ActivePidClaim {
-    fn try_acquire(pid: u32, ipc_prefix: &str) -> Result<Self, VirtInputError> {
-        let key = (pid, ipc_prefix.to_string());
+    pub(crate) fn try_acquire(pid: u32, ipc_prefix: &str) -> Result<Self, VirtInputError> {
+        let key = active_pid_key(pid, ipc_prefix);
         let mut set = active_pids().lock().unwrap_or_else(|p| p.into_inner());
         if !set.insert(key.clone()) {
             return Err(VirtInputError::ShmCreationFailed(format!(
@@ -47,7 +51,7 @@ impl ActivePidClaim {
         Ok(Self { key: Some(key) })
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.key = None;
     }
 }
@@ -166,13 +170,16 @@ pub fn build_mouse_click_sequence(
     let mut seq = Vec::with_capacity(mod_vks.len() * 2 + 3);
 
     for (idx, &vk) in mod_vks.iter().enumerate() {
-        let scan = win32::map_vk_to_scan(vk) as i32;
+        let (scan, ext) = key_scan_and_ext(vk);
         let wait = if idx + 1 == mod_vks.len() {
             p.click_modifier_settle_ms
         } else {
             10.min(p.click_modifier_settle_ms)
         };
-        seq.push((VirtInputEvent::new(EVT_KEY_DOWN, vk as i32, scan, 0), wait));
+        seq.push((
+            VirtInputEvent::new(EVT_KEY_DOWN, vk as i32, scan, ext),
+            wait,
+        ));
     }
     seq.push((
         VirtInputEvent::with_flags(EVT_MOUSE_MOVE, flags, x, y, 0),
@@ -191,8 +198,8 @@ pub fn build_mouse_click_sequence(
         },
     ));
     for &vk in mod_vks.iter().rev() {
-        let scan = win32::map_vk_to_scan(vk) as i32;
-        seq.push((VirtInputEvent::new(EVT_KEY_UP, vk as i32, scan, 0), 0));
+        let (scan, ext) = key_scan_and_ext(vk);
+        seq.push((VirtInputEvent::new(EVT_KEY_UP, vk as i32, scan, ext), 0));
     }
     seq
 }
@@ -292,8 +299,9 @@ impl VirtInputSession {
         // 2. Claim (pid, ipc_prefix) in this host process to prevent same-PID SPSC ring races
         let mut pid_claim = ActivePidClaim::try_acquire(config.pid, &config.ipc_prefix)?;
 
-        // 3. Open target process ONCE (RAII) and pin the PID through query, arch detect & inject
-        let proc_handle = win32::ProcessHandle::open_for_attach(config.pid)?;
+        // 3. Pin target PID with query-limited rights first so anti-cheat checks run before any
+        //    VM-write / remote-thread handle is opened.
+        let query_handle = win32::ProcessHandle::open_query_limited(config.pid)?;
         if !win32::hwnd_belongs_to_pid(config.hwnd, config.pid) {
             return Err(VirtInputError::InvalidTarget {
                 pid: config.pid,
@@ -301,15 +309,15 @@ impl VirtInputSession {
             });
         }
 
-        // 4. Target-specific anti-cheat checks using the pinned process handle
+        // 4. Target-specific anti-cheat checks using the pinned query handle
         let resolved_exe = config
             .exe_path
             .clone()
-            .or_else(|| win32::query_process_image_path_handle(&proc_handle));
+            .or_else(|| win32::query_process_image_path_handle(&query_handle));
         check_anticheat_target_only(&config.guard_policy, resolved_exe.as_deref(), config.pid)?;
 
-        // 5. Detect target architecture (x64 vs 32-bit WoW64) via the SAME handle and resolve DLL
-        let target_arch = win32::detect_process_arch_handle(config.pid, &proc_handle)?;
+        // 5. Detect target architecture (x64 vs 32-bit WoW64) via the SAME query handle and resolve DLL
+        let target_arch = win32::detect_process_arch_handle(config.pid, &query_handle)?;
         let dll_path = win32::resolve_dll_path_for_arch(
             target_arch,
             config.dll_path.as_deref(),
@@ -320,33 +328,23 @@ impl VirtInputSession {
         let (init_x, init_y) =
             win32::client_to_screen_norm(config.hwnd, 0.5, 0.5).unwrap_or((800, 450));
 
-        // 7. Create or re-open shared memory & wake event (owner-only DACL + squat protection)
+        // 7. Create or re-open shared memory & wake event (owner-only DACL + squat protection).
+        //    Validate existing main SHM BEFORE mutating it so later setup errors never hijack a live DLL.
         let mapping = win32::create_or_open_shm_mapping(&config.ipc_prefix, config.pid)?;
-        let feature_flags = config.shm_feature_flags();
-        let (target_gen, need_inject) = {
+        if mapping.already_existed {
             // SAFETY: `mapping.ptr` was just mapped with size `size_of::<SharedVirtInputState>()`.
             let shm = unsafe { &*mapping.ptr };
-            if mapping.already_existed {
-                if !shm.is_valid() || shm.dll_attached.load(Ordering::Acquire) == 0 {
-                    win32::close_shm_mapping(mapping.ptr, mapping.h_map, mapping.h_event);
-                    return Err(VirtInputError::ShmCreationFailed(format!(
-                        "pre-existing shared memory for PID {} is invalid or unattached (possible IPC squat)",
-                        config.pid
-                    )));
-                }
-                let dll_alive = Self::is_heartbeat_fresh_raw(shm, config.heartbeat_stale_ms).0;
-                shm.reserved_flags.store(feature_flags, Ordering::Release);
-                let next_gen = shm.prepare_reattach(hwnd_to_u64(config.hwnd), init_x, init_y);
-                (next_gen, !dll_alive)
-            } else {
-                shm.init_fresh(hwnd_to_u64(config.hwnd), init_x, init_y);
-                shm.reserved_flags.store(feature_flags, Ordering::Release);
-                shm.active.store(1, Ordering::Release);
-                (1u64, true)
+            if !shm.is_valid() || shm.dll_attached.load(Ordering::Acquire) == 0 {
+                win32::close_shm_mapping(mapping.ptr, mapping.h_map, mapping.h_event);
+                return Err(VirtInputError::ShmCreationFailed(format!(
+                    "pre-existing shared memory for PID {} is invalid or unattached (possible IPC squat)",
+                    config.pid
+                )));
             }
-        };
+        }
 
-        // 8. Optional separate AudioTapSharedState mapping (only when requested)
+        // 8. Optional separate AudioTapSharedState mapping (validated BEFORE activating main SHM
+        //    so an audio SHM failure on re-attach never leaves the resident DLL active unowned)
         let (audio_h_map, audio_shm_ptr) = if let Some(audio_cfg) = config.audio_tap {
             match win32::create_or_open_audio_shm_mapping(&config.ipc_prefix, config.pid) {
                 Ok(amap) => {
@@ -384,6 +382,24 @@ impl VirtInputSession {
             (0, std::ptr::null_mut())
         };
 
+        let feature_flags = config.shm_feature_flags();
+        let (target_gen, need_inject) = {
+            // SAFETY: `mapping.ptr` was mapped with size `size_of::<SharedVirtInputState>()` and
+            // validated above when `mapping.already_existed` is true.
+            let shm = unsafe { &*mapping.ptr };
+            if mapping.already_existed {
+                let dll_alive = Self::is_heartbeat_fresh_raw(shm, config.heartbeat_stale_ms).0;
+                shm.reserved_flags.store(feature_flags, Ordering::Release);
+                let next_gen = shm.prepare_reattach(hwnd_to_u64(config.hwnd), init_x, init_y);
+                (next_gen, !dll_alive)
+            } else {
+                shm.init_fresh(hwnd_to_u64(config.hwnd), init_x, init_y);
+                shm.reserved_flags.store(feature_flags, Ordering::Release);
+                shm.active.store(1, Ordering::Release);
+                (1u64, true)
+            }
+        };
+
         // Hand off `ACTIVE_PIDS` ownership to `VirtInputSession::detach_inner`.
         pid_claim.disarm();
         let session = Self {
@@ -406,18 +422,29 @@ impl VirtInputSession {
             }),
         };
 
-        // 9. Inject matching architecture DLL via the SAME pinned handle if not already resident
+        // 9. Open full attach handle ONLY right before injection while `query_handle` remains open
+        //    so the OS cannot recycle `config.pid` between anti-cheat checks and injection.
         if need_inject {
-            if let Err(e) =
-                win32::inject_dll_for_arch_handle(config.pid, &proc_handle, target_arch, &dll_path)
-            {
+            let attach_handle = match win32::ProcessHandle::open_for_attach(config.pid) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = session.detach_inner();
+                    return Err(e);
+                }
+            };
+            if let Err(e) = win32::inject_dll_for_arch_handle(
+                config.pid,
+                &attach_handle,
+                target_arch,
+                &dll_path,
+            ) {
                 let _ = session.detach_inner();
                 return Err(e);
             }
         } else {
             session.signal_event();
         }
-        drop(proc_handle);
+        drop(query_handle);
 
         // 10. Wait for DLL initialization & generation handshake
         let deadline = Instant::now() + Duration::from_millis(config.attach_timeout_ms.max(200));
@@ -482,38 +509,116 @@ impl VirtInputSession {
                 hwnd: new_hwnd,
             });
         }
-        if self.detached.load(Ordering::Acquire) {
-            return Err(VirtInputError::AlreadyDetached);
-        }
         let raw = hwnd_to_u64(new_hwnd);
-        {
-            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
-            let shm = guard.shm().ok_or(VirtInputError::AlreadyDetached)?;
-            if !shm.is_valid() {
-                return Err(VirtInputError::ShmInvalid);
-            }
-            if shm.host_generation.load(Ordering::Acquire) != self.generation {
+        let evt = VirtInputEvent::new(
+            EVT_RETARGET_HWND,
+            (raw & 0xFFFF_FFFF) as u32 as i32,
+            ((raw >> 32) & 0xFFFF_FFFF) as u32 as i32,
+            0,
+        );
+        let mut pushed = false;
+        for attempt in 0..20 {
+            if self.detached.load(Ordering::Acquire) {
                 return Err(VirtInputError::AlreadyDetached);
             }
-            shm.target_hwnd.store(raw, Ordering::Release);
+            {
+                let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+                let shm = guard.shm().ok_or(VirtInputError::AlreadyDetached)?;
+                if !shm.is_valid() {
+                    return Err(VirtInputError::ShmInvalid);
+                }
+                if shm.host_generation.load(Ordering::Acquire) != self.generation {
+                    return Err(VirtInputError::AlreadyDetached);
+                }
+                if shm.active.load(Ordering::Acquire) != 1 {
+                    return Err(VirtInputError::Inactive);
+                }
+                if shm.push_event(evt) {
+                    shm.target_hwnd.store(raw, Ordering::Release);
+                    self.hwnd.store(new_hwnd, Ordering::Release);
+                    if guard.h_event != 0 {
+                        win32::set_event(guard.h_event);
+                    }
+                    self.events_sent.fetch_add(1, Ordering::Relaxed);
+                    pushed = true;
+                    break;
+                }
+            }
+            if attempt + 1 < 20 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-        self.hwnd.store(new_hwnd, Ordering::Release);
-        self.push_event(
-            VirtInputEvent::new(
-                EVT_RETARGET_HWND,
-                (raw & 0xFFFF_FFFF) as u32 as i32,
-                ((raw >> 32) & 0xFFFF_FFFF) as u32 as i32,
-                0,
-            ),
-            true,
-            true,
-        )?;
+        if !pushed {
+            return Err(VirtInputError::RingFull);
+        }
         let _ = self.push_event(
             VirtInputEvent::new(EVT_ACTIVATE_WINDOW, 0, 0, 0),
             true,
             true,
         );
         Ok(())
+    }
+
+    /// Waits up to `timeout` for all ring events enqueued prior to this call to be both popped and
+    /// dispatched by the hook DLL's UI thread.
+    ///
+    /// Returns `true` when all prior events have been dispatched (or if this session is already
+    /// detached, superseded, or invalid), or `false` if `timeout` elapsed with events still
+    /// pending.
+    pub fn wait_ring_drained(&self, timeout: Duration) -> bool {
+        if self.detached.load(Ordering::Acquire) {
+            return true;
+        }
+        let target_write = {
+            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(shm) = guard.shm() else {
+                return true;
+            };
+            if !shm.is_valid() || shm.host_generation.load(Ordering::Acquire) != self.generation {
+                return true;
+            }
+            let w = shm.ring_write_idx.load(Ordering::Acquire);
+            if shm.ring_read_idx.load(Ordering::Acquire) >= w
+                && shm.injected_events_count.load(Ordering::Acquire) >= w
+            {
+                return true;
+            }
+            if guard.h_event != 0 {
+                win32::set_event(guard.h_event);
+            }
+            w
+        };
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(5)),
+            );
+            if self.detached.load(Ordering::Acquire) {
+                return true;
+            }
+            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(shm) = guard.shm() else {
+                return true;
+            };
+            if !shm.is_valid() || shm.host_generation.load(Ordering::Acquire) != self.generation {
+                return true;
+            }
+            if shm.ring_read_idx.load(Ordering::Acquire) >= target_write
+                && shm.injected_events_count.load(Ordering::Acquire) >= target_write
+            {
+                return true;
+            }
+            if guard.h_event != 0 {
+                win32::set_event(guard.h_event);
+            }
+        }
     }
 
     /// Returns `true` iff this session is attached, active, matches its generation, and has a fresh
@@ -556,10 +661,11 @@ impl VirtInputSession {
                 ..Default::default()
             };
         };
+        let owned_valid =
+            shm.is_valid() && shm.host_generation.load(Ordering::Acquire) == self.generation;
         let (fresh, age_ms) = Self::is_heartbeat_fresh_raw(shm, self.heartbeat_stale_ms);
-        let active = shm.is_valid()
-            && shm.host_generation.load(Ordering::Acquire) == self.generation
-            && shm.active.load(Ordering::Acquire) == 1;
+        let attached = owned_valid && fresh;
+        let active = attached && shm.active.load(Ordering::Acquire) == 1;
         let (
             audio_tap_active,
             audio_tap_packets_sent,
@@ -572,7 +678,7 @@ impl VirtInputSession {
             && ashm.is_valid()
         {
             let enabled = ashm.enabled.load(Ordering::Acquire) == 1;
-            let tap_act = fresh && enabled && ashm.active.load(Ordering::Acquire) == 1;
+            let tap_act = attached && enabled && ashm.active.load(Ordering::Acquire) == 1;
             let mute_on = ashm.mute_local_speaker.load(Ordering::Acquire) == 1;
             let silenced = ashm.silenced_buffers.load(Ordering::Relaxed);
             (
@@ -589,8 +695,8 @@ impl VirtInputSession {
         };
 
         VirtInputStatus {
-            attached: fresh,
-            active: fresh && active,
+            attached,
+            active,
             pid: Some(self.pid),
             hwnd: Some(u64_to_hwnd(shm.target_hwnd.load(Ordering::Acquire))),
             events_sent,
@@ -701,7 +807,7 @@ impl VirtInputSession {
     }
 
     /// Performs a paced virtual mouse click while holding optional modifier VKs, guaranteeing
-    /// modifiers are released even on mid-sequence error.
+    /// pressed button and modifiers are released best-effort even on mid-sequence error.
     pub fn send_mouse_click_with_modifiers(
         &self,
         x: i32,
@@ -709,67 +815,45 @@ impl VirtInputSession {
         button: MouseButton,
         mod_vks: &[u16],
     ) -> Result<(), VirtInputError> {
-        let p = self.timing.params();
         let flags = self.coord_space.to_event_flags();
+        let btn = button.to_protocol_button();
         let mut pressed_mods: Vec<u16> = Vec::with_capacity(mod_vks.len());
+        let mut button_pressed = false;
         let mut err_opt: Option<VirtInputError> = None;
 
-        for (idx, &vk) in mod_vks.iter().enumerate() {
-            let scan = win32::map_vk_to_scan(vk) as i32;
-            if let Err(e) = self.push_event(
-                VirtInputEvent::new(EVT_KEY_DOWN, vk as i32, scan, 0),
-                true,
-                true,
-            ) {
+        for (evt, wait_ms) in
+            build_mouse_click_sequence(x, y, button, mod_vks, self.coord_space, self.timing)
+        {
+            if evt.kind == EVT_KEY_UP {
+                // Pressed modifiers are always released best-effort in the cleanup block below.
+                continue;
+            }
+            if let Err(e) = self.push_event(evt, true, true) {
                 err_opt = Some(e);
                 break;
             }
-            pressed_mods.push(vk);
-            let wait = if idx + 1 == mod_vks.len() {
-                p.click_modifier_settle_ms
-            } else {
-                10.min(p.click_modifier_settle_ms)
-            };
-            if wait > 0 {
-                std::thread::sleep(Duration::from_millis(wait));
+            match evt.kind {
+                EVT_KEY_DOWN => pressed_mods.push(evt.arg0 as u16),
+                EVT_MOUSE_DOWN => button_pressed = true,
+                EVT_MOUSE_UP => button_pressed = false,
+                _ => {}
+            }
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(wait_ms));
             }
         }
 
-        if err_opt.is_none() {
-            let btn = button.to_protocol_button();
-            let steps = [
-                (
-                    VirtInputEvent::with_flags(EVT_MOUSE_MOVE, flags, x, y, 0),
-                    p.click_hover_ms,
-                ),
-                (
-                    VirtInputEvent::with_flags(EVT_MOUSE_DOWN, flags, x, y, btn),
-                    p.click_hold_ms,
-                ),
-                (
-                    VirtInputEvent::with_flags(EVT_MOUSE_UP, flags, x, y, btn),
-                    if pressed_mods.is_empty() {
-                        0
-                    } else {
-                        p.click_modifier_release_delay_ms
-                    },
-                ),
-            ];
-            for (evt, wait_ms) in steps {
-                if let Err(e) = self.push_event(evt, true, true) {
-                    err_opt = Some(e);
-                    break;
-                }
-                if wait_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(wait_ms));
-                }
-            }
-        }
-
-        for &vk in pressed_mods.iter().rev() {
-            let scan = win32::map_vk_to_scan(vk) as i32;
+        if button_pressed {
             let _ = self.push_event(
-                VirtInputEvent::new(EVT_KEY_UP, vk as i32, scan, 0),
+                VirtInputEvent::with_flags(EVT_MOUSE_UP, flags, x, y, btn),
+                false,
+                false,
+            );
+        }
+        for &vk in pressed_mods.iter().rev() {
+            let (scan, ext) = key_scan_and_ext(vk);
+            let _ = self.push_event(
+                VirtInputEvent::new(EVT_KEY_UP, vk as i32, scan, ext),
                 false,
                 false,
             );
@@ -808,11 +892,12 @@ impl VirtInputSession {
         if p.click_hold_ms > 0 {
             std::thread::sleep(Duration::from_millis(p.click_hold_ms));
         }
-        self.push_event(
-            VirtInputEvent::with_flags(EVT_MOUSE_UP, flags, x, y, btn),
-            true,
-            true,
-        )
+        let up_evt = VirtInputEvent::with_flags(EVT_MOUSE_UP, flags, x, y, btn);
+        if let Err(e) = self.push_event(up_evt, true, true) {
+            let _ = self.push_event(up_evt, false, false);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Performs a smooth interpolated virtual mouse drag, releasing the pressed button best-effort
@@ -987,20 +1072,41 @@ impl VirtInputSession {
         if self.detached.load(Ordering::Acquire) {
             return Err(VirtInputError::AlreadyDetached);
         }
-        let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
-        let shm = guard.shm().ok_or(VirtInputError::AlreadyDetached)?;
-        if !shm.is_valid() {
-            return Err(VirtInputError::ShmInvalid);
+        {
+            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let shm = guard.shm().ok_or(VirtInputError::AlreadyDetached)?;
+            if !shm.is_valid() {
+                return Err(VirtInputError::ShmInvalid);
+            }
+            if shm.host_generation.load(Ordering::Acquire) != self.generation {
+                return Err(VirtInputError::AlreadyDetached);
+            }
+            shm.reset_all_gamepads_neutral();
         }
-        if shm.host_generation.load(Ordering::Acquire) != self.generation {
-            return Err(VirtInputError::AlreadyDetached);
+        self.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0), false, false)
+    }
+
+    fn retry_push_release_all(&self, check_not_detached: bool) {
+        for _ in 1..20 {
+            std::thread::sleep(Duration::from_millis(2));
+            if check_not_detached && self.detached.load(Ordering::Acquire) {
+                return;
+            }
+            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(shm) = guard.shm() else {
+                return;
+            };
+            if !shm.is_valid() || shm.host_generation.load(Ordering::Acquire) != self.generation {
+                return;
+            }
+            let pushed = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
+            if guard.h_event != 0 {
+                win32::set_event(guard.h_event);
+            }
+            if pushed {
+                return;
+            }
         }
-        shm.reset_all_gamepads_neutral();
-        let _ = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
-        if guard.h_event != 0 {
-            win32::set_event(guard.h_event);
-        }
-        Ok(())
     }
 
     /// Flips `active = 0`, disables audio tap, and queues `EVT_RELEASE_ALL` while keeping
@@ -1009,25 +1115,35 @@ impl VirtInputSession {
         if self.detached.load(Ordering::Acquire) {
             return;
         }
-        let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
-        let is_current_gen = guard.shm().is_some_and(|shm| {
-            shm.is_valid() && shm.host_generation.load(Ordering::Acquire) == self.generation
-        });
-        if !is_current_gen {
-            return;
-        }
-        if let Some(ashm) = guard.audio_shm()
-            && ashm.is_valid()
-        {
-            ashm.disable();
-        }
-        if let Some(shm) = guard.shm() {
-            shm.active.store(0, Ordering::Release);
-            shm.reset_all_gamepads_neutral();
-            let _ = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
-            if guard.h_event != 0 {
-                win32::set_event(guard.h_event);
+        let need_retry = {
+            let guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let is_current_gen = guard.shm().is_some_and(|shm| {
+                shm.is_valid() && shm.host_generation.load(Ordering::Acquire) == self.generation
+            });
+            if !is_current_gen {
+                return;
             }
+            if let Some(ashm) = guard.audio_shm()
+                && ashm.is_valid()
+            {
+                ashm.disable();
+            }
+            if let Some(shm) = guard.shm() {
+                // Enqueue `EVT_RELEASE_ALL` before flipping `active = 0` under `self.handles` so
+                // the ring already carries the release event when the DLL worker observes `active == 0`.
+                let pushed = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
+                shm.active.store(0, Ordering::Release);
+                shm.reset_all_gamepads_neutral();
+                if guard.h_event != 0 {
+                    win32::set_event(guard.h_event);
+                }
+                !pushed
+            } else {
+                false
+            }
+        };
+        if need_retry {
+            self.retry_push_release_all(true);
         }
     }
 
@@ -1052,28 +1168,47 @@ impl VirtInputSession {
         if self.detached.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let mut guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
-        let is_current_gen = guard.shm().is_some_and(|shm| {
-            shm.is_valid() && shm.host_generation.load(Ordering::Acquire) == self.generation
-        });
-        if is_current_gen {
-            if let Some(ashm) = guard.audio_shm()
-                && ashm.is_valid()
-            {
-                ashm.disable();
-            }
-            if let Some(shm) = guard.shm() {
-                shm.active.store(0, Ordering::Release);
-                shm.detach_requested.store(1, Ordering::Release);
-                shm.disconnect_all_gamepads();
-                let _ = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
-                if guard.h_event != 0 {
-                    win32::set_event(guard.h_event);
+        let need_retry = {
+            let mut guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            let is_current_gen = guard.shm().is_some_and(|shm| {
+                shm.is_valid() && shm.host_generation.load(Ordering::Acquire) == self.generation
+            });
+            if is_current_gen {
+                if let Some(ashm) = guard.audio_shm()
+                    && ashm.is_valid()
+                {
+                    ashm.disable();
                 }
+                if let Some(shm) = guard.shm() {
+                    // Enqueue `EVT_RELEASE_ALL` before flipping `active = 0` / `detach_requested = 1`
+                    // under `self.handles` so the worker sees pending events immediately; retry if full.
+                    let pushed = shm.push_event(VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0));
+                    shm.active.store(0, Ordering::Release);
+                    shm.detach_requested.store(1, Ordering::Release);
+                    shm.disconnect_all_gamepads();
+                    if guard.h_event != 0 {
+                        win32::set_event(guard.h_event);
+                    }
+                    if pushed {
+                        guard.close_all();
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    guard.close_all();
+                    false
+                }
+            } else {
+                guard.close_all();
+                false
             }
+        };
+        if need_retry {
+            self.retry_push_release_all(false);
+            let mut guard = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+            guard.close_all();
         }
-        guard.close_all();
-        drop(guard);
         release_active_pid(self.pid, &self.ipc_prefix);
         true
     }

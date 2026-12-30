@@ -135,10 +135,11 @@ pub fn pe_file_arch(path: &Path) -> Option<ProcessArch> {
     if &pe[0..4] != b"PE\0\0" {
         return None;
     }
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
     let opt_magic = u16::from_le_bytes([pe[24], pe[25]]);
-    match opt_magic {
-        0x010B => Some(ProcessArch::X86),
-        0x020B => Some(ProcessArch::X64),
+    match (machine, opt_magic) {
+        (0x014C, 0x010B) => Some(ProcessArch::X86),
+        (0x8664, 0x020B) => Some(ProcessArch::X64),
         _ => None,
     }
 }
@@ -711,7 +712,7 @@ mod imp {
             Ok(Self(h))
         }
 
-        fn open_query_limited(pid: u32) -> Result<Self, VirtInputError> {
+        pub(crate) fn open_query_limited(pid: u32) -> Result<Self, VirtInputError> {
             // SAFETY: Opening `pid` with query-limited permission only; closed in `Drop`.
             let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if h == 0 {
@@ -922,16 +923,15 @@ mod imp {
         }
     }
 
-    pub(crate) fn create_or_open_shm_mapping(
-        prefix: &str,
-        pid: u32,
-    ) -> Result<ShmMapping, VirtInputError> {
-        let sec = OwnerOnlySecurity::new()?;
-        let sa = sec.as_security_attributes();
-        let sa_ptr = (&sa as *const SECURITY_ATTRIBUTES).cast::<c_void>();
-        let shm_w = to_wide_null(&shm_name_with_prefix(prefix, pid));
-        let evt_w = to_wide_null(&event_name_with_prefix(prefix, pid));
-        let sz = size_of::<SharedVirtInputState>() as DWORD;
+    fn create_or_open_mapping_raw(
+        sa: &SECURITY_ATTRIBUTES,
+        name: &str,
+        size: usize,
+        label: &str,
+    ) -> Result<(HANDLE, *mut c_void, bool), VirtInputError> {
+        let sa_ptr = (sa as *const SECURITY_ATTRIBUTES).cast::<c_void>();
+        let shm_w = to_wide_null(name);
+        let sz = size as DWORD;
 
         // SAFETY: `sa_ptr` points to a valid `SECURITY_ATTRIBUTES` with an owner-only DACL and
         // `shm_w` is NUL-terminated UTF-16.
@@ -949,22 +949,14 @@ mod imp {
             // SAFETY: `GetLastError` is always safe immediately after a Win32 failure.
             let err = unsafe { GetLastError() };
             return Err(VirtInputError::ShmCreationFailed(format!(
-                "CreateFileMappingW failed (err={err})"
+                "CreateFileMappingW({label}) failed (err={err})"
             )));
         }
         // SAFETY: Reading `ERROR_ALREADY_EXISTS` immediately after `CreateFileMappingW`.
         let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
 
-        // SAFETY: `h_map` is valid and `size_of::<SharedVirtInputState>()` matches creation size.
-        let view = unsafe {
-            MapViewOfFile(
-                h_map,
-                FILE_MAP_ALL_ACCESS,
-                0,
-                0,
-                size_of::<SharedVirtInputState>(),
-            )
-        };
+        // SAFETY: `h_map` is valid and `size` matches the requested mapping size.
+        let view = unsafe { MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, size) };
         if view.is_null() {
             // SAFETY: Reading error and closing handle on mapping failure.
             let err = unsafe {
@@ -973,10 +965,27 @@ mod imp {
                 e
             };
             return Err(VirtInputError::ShmCreationFailed(format!(
-                "MapViewOfFile failed (err={err})"
+                "MapViewOfFile({label}) failed (err={err})"
             )));
         }
+        Ok((h_map, view, already_existed))
+    }
 
+    pub(crate) fn create_or_open_shm_mapping(
+        prefix: &str,
+        pid: u32,
+    ) -> Result<ShmMapping, VirtInputError> {
+        let sec = OwnerOnlySecurity::new()?;
+        let sa = sec.as_security_attributes();
+        let (h_map, view, already_existed) = create_or_open_mapping_raw(
+            &sa,
+            &shm_name_with_prefix(prefix, pid),
+            size_of::<SharedVirtInputState>(),
+            "main",
+        )?;
+
+        let evt_w = to_wide_null(&event_name_with_prefix(prefix, pid));
+        let sa_ptr = (&sa as *const SECURITY_ATTRIBUTES).cast::<c_void>();
         // SAFETY: `sa_ptr` holds the owner-only DACL and `evt_w` is NUL-terminated UTF-16.
         let h_event = unsafe { CreateEventW(sa_ptr, 0, 0, evt_w.as_ptr()) };
         if h_event == 0 {
@@ -1021,52 +1030,12 @@ mod imp {
     ) -> Result<AudioShmMapping, VirtInputError> {
         let sec = OwnerOnlySecurity::new()?;
         let sa = sec.as_security_attributes();
-        let sa_ptr = (&sa as *const SECURITY_ATTRIBUTES).cast::<c_void>();
-        let shm_w = to_wide_null(&audio_shm_name_with_prefix(prefix, pid));
-        let sz = size_of::<AudioTapSharedState>() as DWORD;
-
-        // SAFETY: `sa_ptr` holds the owner-only DACL and `shm_w` is NUL-terminated UTF-16.
-        let h_map = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                sa_ptr,
-                PAGE_READWRITE,
-                0,
-                sz,
-                shm_w.as_ptr(),
-            )
-        };
-        if h_map == 0 {
-            // SAFETY: Reading Win32 error code.
-            let err = unsafe { GetLastError() };
-            return Err(VirtInputError::ShmCreationFailed(format!(
-                "CreateFileMappingW(audio) failed (err={err})"
-            )));
-        }
-        // SAFETY: Checking `ERROR_ALREADY_EXISTS` immediately after `CreateFileMappingW`.
-        let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-
-        // SAFETY: `h_map` is valid and size matches `AudioTapSharedState`.
-        let view = unsafe {
-            MapViewOfFile(
-                h_map,
-                FILE_MAP_ALL_ACCESS,
-                0,
-                0,
-                size_of::<AudioTapSharedState>(),
-            )
-        };
-        if view.is_null() {
-            // SAFETY: Reading error and closing handle on failure.
-            let err = unsafe {
-                let e = GetLastError();
-                CloseHandle(h_map);
-                e
-            };
-            return Err(VirtInputError::ShmCreationFailed(format!(
-                "MapViewOfFile(audio) failed (err={err})"
-            )));
-        }
+        let (h_map, view, already_existed) = create_or_open_mapping_raw(
+            &sa,
+            &audio_shm_name_with_prefix(prefix, pid),
+            size_of::<AudioTapSharedState>(),
+            "audio",
+        )?;
 
         Ok(AudioShmMapping {
             h_map,
@@ -1469,16 +1438,23 @@ mod imp {
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
         entry.dw_size = size_of::<PROCESSENTRY32W>() as DWORD;
         // SAFETY: `entry.dw_size` is initialized per Win32 contract.
-        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-            loop {
-                let name = utf16_cstr_to_string(&entry.sz_exe_file);
-                if !name.is_empty() {
-                    out.push(name);
-                }
-                // SAFETY: Valid snapshot handle and initialized `entry`.
-                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                    break;
-                }
+        if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+            // SAFETY: Capturing Win32 error BEFORE `CloseHandle` so `GetLastError` is preserved.
+            let err = unsafe {
+                let e = GetLastError();
+                CloseHandle(snap);
+                e
+            };
+            return Err(format!("Process32FirstW failed (err={err})"));
+        }
+        loop {
+            let name = utf16_cstr_to_string(&entry.sz_exe_file);
+            if !name.is_empty() {
+                out.push(name);
+            }
+            // SAFETY: Valid snapshot handle and initialized `entry`.
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
             }
         }
         // SAFETY: Closing snapshot handle.
@@ -1519,16 +1495,23 @@ mod imp {
         let mut entry: MODULEENTRY32W = unsafe { zeroed() };
         entry.dw_size = size_of::<MODULEENTRY32W>() as DWORD;
         // SAFETY: `entry.dw_size` is initialized per Win32 contract.
-        if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
-            loop {
-                let name = utf16_cstr_to_string(&entry.sz_module);
-                if !name.is_empty() {
-                    out.push(name);
-                }
-                // SAFETY: Valid snapshot handle and initialized `entry`.
-                if unsafe { Module32NextW(snap, &mut entry) } == 0 {
-                    break;
-                }
+        if unsafe { Module32FirstW(snap, &mut entry) } == 0 {
+            // SAFETY: Capturing Win32 error BEFORE `CloseHandle` so `GetLastError` is preserved.
+            let err = unsafe {
+                let e = GetLastError();
+                CloseHandle(snap);
+                e
+            };
+            return Err(format!("Module32FirstW(pid={pid}) failed (err={err})"));
+        }
+        loop {
+            let name = utf16_cstr_to_string(&entry.sz_module);
+            if !name.is_empty() {
+                out.push(name);
+            }
+            // SAFETY: Valid snapshot handle and initialized `entry`.
+            if unsafe { Module32NextW(snap, &mut entry) } == 0 {
+                break;
             }
         }
         // SAFETY: Closing snapshot handle.
@@ -1563,17 +1546,18 @@ mod imp {
             let mut st: SERVICE_STATUS = unsafe { zeroed() };
             // SAFETY: `h_svc` is valid and `st` is writable.
             let ok = unsafe { QueryServiceStatus(h_svc, &mut st) };
-            // SAFETY: Closing service handle.
-            unsafe { CloseServiceHandle(h_svc) };
             if ok == 0 {
-                // SAFETY: Reading error and closing SCM handle before returning fail-closed error.
+                // SAFETY: Reading Win32 error BEFORE closing handles so `GetLastError` is preserved.
                 let err = unsafe {
                     let e = GetLastError();
+                    CloseServiceHandle(h_svc);
                     CloseServiceHandle(scm);
                     e
                 };
                 return Err(format!("QueryServiceStatus({svc_name}) failed (err={err})"));
             }
+            // SAFETY: Closing service handle.
+            unsafe { CloseServiceHandle(h_svc) };
             if st.dw_current_state == SERVICE_RUNNING {
                 running.push(svc_name.to_string());
             }
@@ -1592,6 +1576,10 @@ mod imp {
 
     impl ProcessHandle {
         pub(crate) fn open_for_attach(_pid: u32) -> Result<Self, VirtInputError> {
+            Err(VirtInputError::UnsupportedPlatform)
+        }
+
+        pub(crate) fn open_query_limited(_pid: u32) -> Result<Self, VirtInputError> {
             Err(VirtInputError::UnsupportedPlatform)
         }
     }

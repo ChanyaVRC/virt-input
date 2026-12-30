@@ -16,12 +16,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use virt_input_host::{
     AntiCheatPolicy, AttachConfig, CoordSpace, DEFAULT_HOOK_DLL_NAME, GAMEPAD_BTN_A,
     GAMEPAD_BTN_DPAD_RIGHT, GAMEPAD_BTN_START, GamepadState, MouseButton, ProcessArch,
-    TimingProfile, VirtInputSession, detect_process_arch,
+    TimingProfile, VirtInputError, VirtInputSession, detect_process_arch,
     protocol::{HOOK_MASK_DINPUT, HOOK_MASK_XINPUT},
 };
 
@@ -1327,6 +1327,94 @@ fn real_process_attach_input_detach_and_same_pid_reattach_succeeds() {
     );
 
     sess2.detach();
+    target.shutdown_and_verify_exited();
+}
+
+#[test]
+fn real_process_duplicate_attach_detach_now_and_retarget_hwnd() {
+    let mut target = HiddenTargetProcess::spawn();
+    let cfg = make_test_attach_config(&target, CoordSpace::Client);
+
+    let sess1 = Arc::new(VirtInputSession::attach(cfg.clone()).expect("attach gen 1"));
+    let sess1_clone = Arc::clone(&sess1);
+
+    // 1. Duplicate attach on the same PID (both exact and case-variant prefix) must be rejected.
+    let dup_exact = VirtInputSession::attach(cfg.clone());
+    assert!(
+        matches!(dup_exact, Err(VirtInputError::ShmCreationFailed(_))),
+        "duplicate attach must fail with ShmCreationFailed"
+    );
+    let mut cfg_lower = cfg.clone();
+    cfg_lower.ipc_prefix = cfg_lower.ipc_prefix.to_ascii_lowercase();
+    let dup_case = VirtInputSession::attach(cfg_lower);
+    assert!(
+        matches!(dup_case, Err(VirtInputError::ShmCreationFailed(_))),
+        "case-variant duplicate attach must fail with ShmCreationFailed"
+    );
+
+    // 2. Invalid retargets must fail without mutating `hwnd()`.
+    assert_eq!(
+        sess1.retarget_hwnd(0),
+        Err(VirtInputError::InvalidTarget {
+            pid: target.pid,
+            hwnd: 0,
+        })
+    );
+    assert_eq!(sess1.hwnd(), target.hwnd);
+    assert_eq!(
+        sess1.retarget_hwnd(0x1234),
+        Err(VirtInputError::InvalidTarget {
+            pid: target.pid,
+            hwnd: 0x1234,
+        })
+    );
+    assert_eq!(sess1.hwnd(), target.hwnd);
+
+    // Valid same-PID retarget succeeds and drains cleanly.
+    sess1
+        .retarget_hwnd(target.hwnd)
+        .expect("retarget to valid same-PID HWND must succeed");
+    assert_eq!(sess1.hwnd(), target.hwnd);
+    assert!(sess1.wait_ring_drained(Duration::from_secs(2)));
+
+    // Deactivated retarget must fail with `Inactive` without mutating state.
+    sess1.deactivate();
+    assert_eq!(
+        sess1.retarget_hwnd(target.hwnd),
+        Err(VirtInputError::Inactive)
+    );
+    assert_eq!(sess1.hwnd(), target.hwnd);
+
+    // 3. `detach_now()` through `Arc` immediately frees the active-PID slot even while a clone
+    //    remains alive, enabling immediate gen-2 re-attach.
+    sess1.detach_now().expect("first detach_now must succeed");
+    assert_eq!(sess1.detach_now(), Err(VirtInputError::AlreadyDetached));
+    assert!(!sess1.status().attached);
+    assert!(!sess1.status().active);
+
+    target.clear_observed();
+    let sess2 = VirtInputSession::attach(cfg).expect("re-attach after detach_now must succeed");
+    assert_eq!(sess2.status().host_generation, 2);
+    sess2
+        .send_mouse_click(140, 95, MouseButton::Left)
+        .expect("gen 2 click");
+    assert!(
+        sess2.wait_ring_drained(Duration::from_secs(2)),
+        "wait_ring_drained must succeed on gen 2 click"
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| {
+                l.contains("EVT LBUTTONDOWN cx=140 cy=95")
+            })
+            .is_some(),
+        "gen 2 click missing after detach_now re-attach; observed={:?}",
+        target.observed
+    );
+
+    sess2.detach();
+    drop(sess1_clone);
+    drop(sess1);
     target.shutdown_and_verify_exited();
 }
 

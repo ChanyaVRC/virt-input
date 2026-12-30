@@ -5,6 +5,7 @@
 //! semantics before DLL injection.
 
 use crate::win32;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
@@ -41,6 +42,7 @@ const ANTICHEAT_SUBSTR_INDICATORS: &[(&str, &str)] = &[
     ("denuvoanticheat", "DenuvoAntiCheat"),
     ("denuvo-anti-cheat", "DenuvoAntiCheat"),
     ("denuvo_anti_cheat", "DenuvoAntiCheat"),
+    ("denuvo anti-cheat", "DenuvoAntiCheat"),
     ("blackcipher", "NexonGameSecurity"),
     ("punkbuster", "PunkBuster"),
     ("pnkbstr", "PunkBuster"),
@@ -157,45 +159,38 @@ pub fn match_anticheat_name(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Recursively scans `dir` up to `max_depth` (bounded to [`MAX_DIR_SCAN_ENTRIES`] entries) for any
-/// anti-cheat file or folder trace.
+/// Breadth-first scans `dir` up to `max_depth` (bounded to [`MAX_DIR_SCAN_ENTRIES`] entries) for
+/// any anti-cheat file or folder trace so root-level indicators are always inspected before deep
+/// asset trees can exhaust the entry budget.
 pub fn scan_dir_for_anticheat(dir: &Path, max_depth: usize) -> Option<AntiCheatFinding> {
     let mut remaining = MAX_DIR_SCAN_ENTRIES;
-    scan_dir_inner(dir, 0, max_depth, &mut remaining)
-}
+    let mut queue = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0usize));
 
-fn scan_dir_inner(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    remaining: &mut usize,
-) -> Option<AntiCheatFinding> {
-    if depth > max_depth || *remaining == 0 {
-        return None;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return None;
-    };
-    for entry in rd.flatten() {
-        if *remaining == 0 {
-            return None;
+    while let Some((current_dir, depth)) = queue.pop_front() {
+        if depth > max_depth || remaining == 0 {
+            continue;
         }
-        *remaining -= 1;
+        let Ok(rd) = std::fs::read_dir(&current_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if remaining == 0 {
+                return None;
+            }
+            remaining -= 1;
 
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(label) = match_anticheat_name(&name) {
-            return Some(AntiCheatFinding {
-                source: "game_dir".to_string(),
-                indicator: label.to_string(),
-                detail: name,
-            });
-        }
-        if depth < max_depth
-            && *remaining > 0
-            && entry.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(found) = scan_dir_inner(&entry.path(), depth + 1, max_depth, remaining)
-        {
-            return Some(found);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(label) = match_anticheat_name(&name) {
+                return Some(AntiCheatFinding {
+                    source: "game_dir".to_string(),
+                    indicator: label.to_string(),
+                    detail: name,
+                });
+            }
+            if depth < max_depth && remaining > 0 && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                queue.push_back((entry.path(), depth + 1));
+            }
         }
     }
     None
