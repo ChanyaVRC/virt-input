@@ -111,12 +111,16 @@ pub fn encode_normalized_q16(v: f32) -> i32 {
     (v.clamp(0.0, 1.0) * (NORMALIZED_Q16_MAX as f32)).round() as i32
 }
 
-/// Decodes a `0..=65535` (`Q16`) coordinate into a pixel offset inside `[0, span)`.
+/// Decodes a `0..=65535` (`Q16`) coordinate into a pixel offset inside `[0, span)` (or `0` when
+/// `span_px <= 1`).
 #[inline]
 pub fn decode_normalized_q16(q16: i32, span_px: i32) -> i32 {
+    if span_px <= 1 {
+        return 0;
+    }
     let clamped = q16.clamp(0, NORMALIZED_Q16_MAX) as i64;
-    let span = span_px.max(1) as i64;
-    ((clamped * span) / (NORMALIZED_Q16_MAX as i64)) as i32
+    let max_px = (span_px - 1) as i64;
+    ((clamped * max_px + (NORMALIZED_Q16_MAX as i64) / 2) / (NORMALIZED_Q16_MAX as i64)) as i32
 }
 
 // =============================================================================
@@ -658,10 +662,18 @@ mod tests {
 
         assert_eq!(decode_normalized_q16(encode_normalized_q16(0.0), 1000), 0);
         assert_eq!(decode_normalized_q16(encode_normalized_q16(0.5), 1000), 500);
-        assert_eq!(
-            decode_normalized_q16(encode_normalized_q16(1.0), 1000),
-            1000
-        );
+        assert_eq!(decode_normalized_q16(encode_normalized_q16(1.0), 1000), 999);
+        assert_eq!(decode_normalized_q16(0, 1920), 0);
+        assert_eq!(decode_normalized_q16(32_768, 1920), 960);
+        assert_eq!(decode_normalized_q16(65_535, 1920), 1919);
+        assert_eq!(decode_normalized_q16(-10, 1000), 0);
+        assert_eq!(decode_normalized_q16(100_000, 1000), 999);
+        assert_eq!(decode_normalized_q16(65_535, 1), 0);
+        assert_eq!(decode_normalized_q16(65_535, 0), 0);
+        assert_eq!(decode_normalized_q16(65_535, -8), 0);
+        assert_eq!(decode_normalized_q16(0, 2), 0);
+        assert_eq!(decode_normalized_q16(32_768, 2), 1);
+        assert_eq!(decode_normalized_q16(65_535, 2), 1);
         assert_eq!(shm_name_for_pid(42), "Local\\VirtInput_42");
         assert_eq!(event_name_for_pid(42), "Local\\VirtInputEvt_42");
         assert_eq!(audio_shm_name_for_pid(42), "Local\\VirtInputAudio_42");
