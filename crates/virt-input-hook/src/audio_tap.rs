@@ -3,7 +3,7 @@
 //! Compiled ONLY when the `wasapi-audio-tap` Cargo feature is enabled so generic virtual-input
 //! builds have zero `ole32` linkage, zero COM initialization, and zero UDP sender threads.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use virt_input_protocol::audio::{
     KAUD_FLAG_DLL_TAP, KAUD_FLAG_LOCAL_MUTED, KAUD_HEADER_LEN, KAUD_MAGIC, KAUD_VERSION,
 };
@@ -13,6 +13,27 @@ pub const AUDIO_TAP_RING_CAP: usize = 16_384;
 const AUDIO_TAP_RING_MASK: usize = AUDIO_TAP_RING_CAP - 1;
 /// Stereo frames per UDP packet (480 frames = 10 ms @ 48 kHz -> 1,936 B datagram, well below MTU).
 pub const KAUD_FRAMES_PER_PACKET: usize = 480;
+
+/// Integer anti-aliasing decimation factor applied inside the DLL before `KAUD` UDP transmission
+/// when Windows runs high-sample-rate shared mode (`192 kHz -> 48 kHz`, `96 kHz -> 48 kHz`,
+/// `176.4 kHz -> 44.1 kHz`, `88.2 kHz -> 44.1 kHz`).
+#[inline]
+pub const fn decimation_factor_for_rate(sample_rate: u32) -> u32 {
+    if sample_rate > 144_000 {
+        4
+    } else if sample_rate > 64_000 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Output `KAUD` sample rate after DLL-side integer anti-aliasing decimation.
+#[inline]
+pub const fn decimated_sample_rate(sample_rate: u32) -> u32 {
+    let f = decimation_factor_for_rate(sample_rate);
+    sample_rate / f
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormatInfo {
@@ -45,6 +66,10 @@ pub struct LockFreeAudioTapRing {
     read_idx: AtomicU64,
     writer_busy: AtomicBool,
     sample_rate: AtomicU32,
+    decim_factor: AtomicU32,
+    decim_count: AtomicU32,
+    decim_acc_l: AtomicI32,
+    decim_acc_r: AtomicI32,
 }
 
 impl LockFreeAudioTapRing {
@@ -57,6 +82,10 @@ impl LockFreeAudioTapRing {
             read_idx: AtomicU64::new(0),
             writer_busy: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48_000),
+            decim_factor: AtomicU32::new(1),
+            decim_count: AtomicU32::new(0),
+            decim_acc_l: AtomicI32::new(0),
+            decim_acc_r: AtomicI32::new(0),
         }
     }
 
@@ -76,6 +105,12 @@ impl LockFreeAudioTapRing {
     pub fn clear(&self) {
         let w = self.write_idx.load(Ordering::Acquire);
         self.read_idx.store(w, Ordering::Release);
+        if self.try_enter_writer() {
+            self.decim_count.store(0, Ordering::Relaxed);
+            self.decim_acc_l.store(0, Ordering::Relaxed);
+            self.decim_acc_r.store(0, Ordering::Relaxed);
+            self.writer_busy.store(false, Ordering::Release);
+        }
     }
 
     pub fn available_frames(&self) -> usize {
@@ -108,8 +143,9 @@ impl LockFreeAudioTapRing {
         false
     }
 
-    /// Converts raw WASAPI PCM bytes into stereo `i16` and pushes them into the ring buffer
-    /// without heap allocation.
+    /// Converts raw WASAPI PCM bytes into stereo `i16` (applying phase-continuous box-car
+    /// anti-aliasing decimation whenever `fmt.sample_rate > 64_000`, e.g. `192 kHz -> 48 kHz`)
+    /// and pushes them into the ring buffer without heap allocation.
     pub fn push_wasapi_pcm(
         &self,
         raw: Option<&[u8]>,
@@ -123,26 +159,46 @@ impl LockFreeAudioTapRing {
         if !self.try_enter_writer() {
             return 0;
         }
-        self.sample_rate.store(fmt.sample_rate, Ordering::Release);
+        let factor = decimation_factor_for_rate(fmt.sample_rate);
+        let out_sr = fmt.sample_rate / factor;
+        self.sample_rate.store(out_sr, Ordering::Release);
+
+        if self.decim_factor.swap(factor, Ordering::Relaxed) != factor {
+            self.decim_count.store(0, Ordering::Relaxed);
+            self.decim_acc_l.store(0, Ordering::Relaxed);
+            self.decim_acc_r.store(0, Ordering::Relaxed);
+        }
 
         let mut w = self.write_idx.load(Ordering::Relaxed);
         let r = self.read_idx.load(Ordering::Acquire);
         let used = w.wrapping_sub(r) as usize;
         let free = AUDIO_TAP_RING_CAP.saturating_sub(used);
-        let to_write = num_frames.min(free);
-        if to_write == 0 {
+        if free == 0 {
             self.writer_busy.store(false, Ordering::Release);
             return 0;
         }
 
+        let factor_usize = factor as usize;
         if is_silent || raw.is_none() {
-            for _ in 0..to_write {
+            let out_frames = if factor_usize == 1 {
+                num_frames.min(free)
+            } else {
+                let prev_cnt = self.decim_count.load(Ordering::Relaxed) as usize;
+                let total = prev_cnt.saturating_add(num_frames);
+                let produced = (total / factor_usize).min(free);
+                let rem = total % factor_usize;
+                self.decim_count.store(rem as u32, Ordering::Relaxed);
+                self.decim_acc_l.store(0, Ordering::Relaxed);
+                self.decim_acc_r.store(0, Ordering::Relaxed);
+                produced
+            };
+            for _ in 0..out_frames {
                 self.frames[(w as usize) & AUDIO_TAP_RING_MASK].store(0, Ordering::Relaxed);
                 w = w.wrapping_add(1);
             }
             self.write_idx.store(w, Ordering::Release);
             self.writer_busy.store(false, Ordering::Release);
-            return to_write;
+            return out_frames;
         }
 
         let Some(bytes) = raw else {
@@ -154,21 +210,60 @@ impl LockFreeAudioTapRing {
             self.writer_busy.store(false, Ordering::Release);
             return 0;
         }
-        let avail_frames = (bytes.len() / block_align).min(to_write);
+        let avail_input = (bytes.len() / block_align).min(num_frames);
         let ch = fmt.channels as usize;
 
-        for i in 0..avail_frames {
+        if factor_usize == 1 {
+            let to_write = avail_input.min(free);
+            for i in 0..to_write {
+                let base = i * block_align;
+                let (l, r_sample) =
+                    decode_frame_to_stereo_i16(&bytes[base..base + block_align], ch, fmt);
+                self.frames[(w as usize) & AUDIO_TAP_RING_MASK]
+                    .store(Self::pack_stereo(l, r_sample), Ordering::Relaxed);
+                w = w.wrapping_add(1);
+            }
+            self.write_idx.store(w, Ordering::Release);
+            self.writer_busy.store(false, Ordering::Release);
+            return to_write;
+        }
+
+        let mut acc_l = self.decim_acc_l.load(Ordering::Relaxed);
+        let mut acc_r = self.decim_acc_r.load(Ordering::Relaxed);
+        let mut cnt = self.decim_count.load(Ordering::Relaxed);
+        let mut written = 0usize;
+        let factor_i32 = factor as i32;
+
+        for i in 0..avail_input {
             let base = i * block_align;
             let (l, r_sample) =
                 decode_frame_to_stereo_i16(&bytes[base..base + block_align], ch, fmt);
-            self.frames[(w as usize) & AUDIO_TAP_RING_MASK]
-                .store(Self::pack_stereo(l, r_sample), Ordering::Relaxed);
-            w = w.wrapping_add(1);
+            acc_l += i32::from(l);
+            acc_r += i32::from(r_sample);
+            cnt += 1;
+            if cnt == factor {
+                if written < free {
+                    let out_l = (acc_l / factor_i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16;
+                    let out_r = (acc_r / factor_i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16;
+                    self.frames[(w as usize) & AUDIO_TAP_RING_MASK]
+                        .store(Self::pack_stereo(out_l, out_r), Ordering::Relaxed);
+                    w = w.wrapping_add(1);
+                    written += 1;
+                }
+                acc_l = 0;
+                acc_r = 0;
+                cnt = 0;
+            }
         }
 
+        self.decim_acc_l.store(acc_l, Ordering::Relaxed);
+        self.decim_acc_r.store(acc_r, Ordering::Relaxed);
+        self.decim_count.store(cnt, Ordering::Relaxed);
         self.write_idx.store(w, Ordering::Release);
         self.writer_busy.store(false, Ordering::Release);
-        avail_frames
+        written
     }
 
     /// Pops up to `max_frames` stereo `i16` samples into `out_interleaved`.
@@ -291,6 +386,175 @@ pub fn decode_frame_to_stereo_i16(frame: &[u8], ch: usize, fmt: AudioFormatInfo)
     (f32_to_i16(l), f32_to_i16(r))
 }
 
+/// Auto-detects the true WASAPI PCM sample format (`f32`, `i16`, `i24`, or `i32`) from a
+/// guaranteed-in-bounds prefix (`probe`, e.g. `<= actual_frames * 2` bytes) of a non-silent
+/// `IAudioRenderClient::ReleaseBuffer` payload when `IAudioClient::Initialize` ran before DLL
+/// attachment.
+pub fn detect_pcm_format_from_bytes(
+    probe: &[u8],
+    hint: AudioFormatInfo,
+) -> Option<AudioFormatInfo> {
+    let aligned4 = probe.len() & !3;
+    if aligned4 < 32 {
+        return None;
+    }
+
+    let max_words = (aligned4 / 4).min(512);
+    let mut nonzero_f32 = 0usize;
+    let mut valid_f32 = 0usize;
+    for idx in 0..max_words {
+        let off = idx * 4;
+        let bits = u32::from_le_bytes([probe[off], probe[off + 1], probe[off + 2], probe[off + 3]]);
+        if bits == 0 || bits == 0x8000_0000 {
+            continue;
+        }
+        nonzero_f32 += 1;
+        let v = f32::from_bits(bits);
+        if v.is_finite() {
+            let av = v.abs();
+            if (1e-7..=4.0).contains(&av) {
+                valid_f32 += 1;
+            }
+        }
+    }
+    if nonzero_f32 < 8 {
+        return None;
+    }
+    if valid_f32 * 100 >= nonzero_f32 * 95 {
+        return Some(AudioFormatInfo {
+            bits_per_sample: 32,
+            is_float: true,
+            ..hint
+        });
+    }
+
+    let ch = (hint.channels as usize).max(1);
+    let mut even_sum = 0.0f64;
+    let mut even_diff_1 = 0.0f64;
+    let mut even_diff_ch = 0.0f64;
+    let mut odd_sum = 0.0f64;
+    let mut odd_diff_1 = 0.0f64;
+    let mut odd_diff_ch = 0.0f64;
+    for idx in 0..max_words {
+        let off = idx * 4;
+        let e = i32::from(i16::from_le_bytes([probe[off], probe[off + 1]]));
+        let o = i32::from(i16::from_le_bytes([probe[off + 2], probe[off + 3]]));
+        even_sum += e.unsigned_abs() as f64;
+        odd_sum += o.unsigned_abs() as f64;
+        if idx >= 1 {
+            let p_off = (idx - 1) * 4;
+            let pe = i32::from(i16::from_le_bytes([probe[p_off], probe[p_off + 1]]));
+            let po = i32::from(i16::from_le_bytes([probe[p_off + 2], probe[p_off + 3]]));
+            even_diff_1 += (e - pe).unsigned_abs() as f64;
+            odd_diff_1 += (o - po).unsigned_abs() as f64;
+        }
+        if idx >= ch {
+            let p_off = (idx - ch) * 4;
+            let pe = i32::from(i16::from_le_bytes([probe[p_off], probe[p_off + 1]]));
+            let po = i32::from(i16::from_le_bytes([probe[p_off + 2], probe[p_off + 3]]));
+            even_diff_ch += (e - pe).unsigned_abs() as f64;
+            odd_diff_ch += (o - po).unsigned_abs() as f64;
+        }
+    }
+
+    let r_even_1 = if even_sum > 1.0 {
+        even_diff_1 / even_sum
+    } else {
+        0.0
+    };
+    let r_odd_1 = if odd_sum > 1.0 {
+        odd_diff_1 / odd_sum
+    } else {
+        0.0
+    };
+    let r_even_ch = if even_sum > 1.0 {
+        even_diff_ch / even_sum
+    } else {
+        0.0
+    };
+    let r_odd_ch = if odd_sum > 1.0 {
+        odd_diff_ch / odd_sum
+    } else {
+        0.0
+    };
+
+    let i24_stride = ch * 3;
+    let i24_frames = (probe.len() / i24_stride).min(256);
+    let r_i24 = if i24_frames >= 8 {
+        let mut s24 = 0.0f64;
+        let mut d24 = 0.0f64;
+        let mut prev0: Option<i32> = None;
+        for f in 0..i24_frames {
+            let off = f * i24_stride;
+            let raw = (probe[off] as i32)
+                | ((probe[off + 1] as i32) << 8)
+                | ((probe[off + 2] as i8 as i32) << 16);
+            s24 += raw.unsigned_abs() as f64;
+            if let Some(p) = prev0 {
+                d24 += (raw - p).unsigned_abs() as f64;
+            }
+            prev0 = Some(raw);
+        }
+        if s24 > 1.0 { d24 / s24 } else { 2.0 }
+    } else {
+        2.0
+    };
+
+    let i16_rough = match (even_sum > 1.0, odd_sum > 1.0) {
+        (true, true) => 0.5 * (r_even_1 + r_odd_1),
+        (true, false) => r_even_1,
+        (false, true) => r_odd_1,
+        (false, false) => 2.0,
+    };
+
+    let is_i32_dithered = even_sum > 1.0 && odd_sum > 1.0 && r_even_ch > 1.05 && r_odd_ch < 0.85;
+    let is_i32_zero_padded = even_sum <= 1.0 && odd_sum > 100.0 && hint.bits_per_sample == 32;
+
+    if is_i32_dithered || is_i32_zero_padded {
+        return Some(AudioFormatInfo {
+            bits_per_sample: 32,
+            is_float: false,
+            ..hint
+        });
+    }
+
+    if r_i24 < 0.85 && r_i24 < i16_rough * 0.70 {
+        return Some(AudioFormatInfo {
+            bits_per_sample: 24,
+            is_float: false,
+            ..hint
+        });
+    }
+
+    Some(AudioFormatInfo {
+        bits_per_sample: 16,
+        is_float: false,
+        ..hint
+    })
+}
+
+/// Snaps a measured WASAPI frame rate (frames/sec over `>= 400 ms`) to a standard audio rate
+/// when a pre-initialized `AUTOCONVERTPCM` stream runs at a materially different rate than
+/// `GetMixFormat()`.
+pub fn snap_measured_sample_rate(measured_hz: u64, current_hz: u32) -> Option<u32> {
+    const STANDARD_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+    if current_hz == 0 || !(8_000..=250_000).contains(&measured_hz) {
+        return None;
+    }
+    let best = STANDARD_RATES
+        .iter()
+        .copied()
+        .min_by_key(|&r| measured_hz.abs_diff(u64::from(r)))?;
+    if measured_hz.abs_diff(u64::from(best)) * 100 > u64::from(best) * 12 {
+        return None;
+    }
+    if u64::from(best).abs_diff(u64::from(current_hz)) * 100 > u64::from(current_hz) * 20 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
 /// Builds a `KAUD` v1 UDP datagram into a reusable byte buffer.
 pub fn encode_kaud_v1_into(
     out: &mut Vec<u8>,
@@ -393,6 +657,12 @@ pub mod win_wasapi {
         0x3146,
         0x4483,
         [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
+    );
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = guid(
+        0x0000_0001,
+        0x0000,
+        0x0010,
+        [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
     );
     const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = guid(
         0x0000_0003,
@@ -522,6 +792,11 @@ pub mod win_wasapi {
         pub(crate) last_buf_frames: u32,
         pub(crate) last_used_seq: u64,
         pub(crate) format: AudioFormatInfo,
+        pub(crate) format_verified: bool,
+        pub(crate) rate_verified: bool,
+        pub(crate) rate_probe_start_ms: u64,
+        pub(crate) rate_probe_frames: u64,
+        pub(crate) rate_probe_buffers: u32,
     }
 
     impl RenderSlot {
@@ -537,6 +812,11 @@ pub mod win_wasapi {
                     bits_per_sample: 32,
                     is_float: true,
                 },
+                format_verified: false,
+                rate_verified: false,
+                rate_probe_start_ms: 0,
+                rate_probe_frames: 0,
+                rate_probe_buffers: 0,
             }
         }
     }
@@ -631,11 +911,16 @@ pub mod win_wasapi {
                 slot.last_used_seq = cur_seq;
                 if let Some(fmt) = fmt_override {
                     slot.format = fmt;
+                    slot.format_verified = true;
+                    slot.rate_verified = true;
                 }
                 return Some(slot);
             }
 
-            let fmt = fmt_override.unwrap_or(default_fmt);
+            let (fmt, verified) = match fmt_override {
+                Some(f) => (f, true),
+                None => (default_fmt, false),
+            };
             if let Some(idx) = slots.iter().position(|s| s.client_ptr == 0) {
                 let slot = &mut slots[idx];
                 slot.client_ptr = render_client;
@@ -643,6 +928,11 @@ pub mod win_wasapi {
                 slot.last_buf_frames = 0;
                 slot.last_used_seq = cur_seq;
                 slot.format = fmt;
+                slot.format_verified = verified;
+                slot.rate_verified = verified;
+                slot.rate_probe_start_ms = 0;
+                slot.rate_probe_frames = 0;
+                slot.rate_probe_buffers = 0;
                 return Some(slot);
             }
 
@@ -658,6 +948,11 @@ pub mod win_wasapi {
             slot.last_buf_frames = 0;
             slot.last_used_seq = cur_seq;
             slot.format = fmt;
+            slot.format_verified = verified;
+            slot.rate_verified = verified;
+            slot.rate_probe_start_ms = 0;
+            slot.rate_probe_frames = 0;
+            slot.rate_probe_buffers = 0;
             Some(slot)
         }
 
@@ -709,19 +1004,20 @@ pub mod win_wasapi {
         pub(crate) fn take_release_buffer(
             &mut self,
             render_client: usize,
-        ) -> Option<(usize, u32, AudioFormatInfo)> {
+        ) -> Option<(usize, usize, u32, AudioFormatInfo, bool)> {
             if render_client == 0 {
                 return None;
             }
             let cur_seq = self.next_seq();
-            let slot = self
+            let idx = self
                 .slots
-                .iter_mut()
-                .find(|s| s.client_ptr == render_client)?;
+                .iter()
+                .position(|s| s.client_ptr == render_client)?;
+            let slot = &mut self.slots[idx];
             slot.last_used_seq = cur_seq;
             let buf_ptr = core::mem::replace(&mut slot.last_buf_ptr, 0);
             let max_frames = core::mem::replace(&mut slot.last_buf_frames, 0);
-            (buf_ptr != 0).then_some((buf_ptr, max_frames, slot.format))
+            (buf_ptr != 0).then_some((idx, buf_ptr, max_frames, slot.format, slot.format_verified))
         }
     }
 
@@ -824,7 +1120,13 @@ pub mod win_wasapi {
             // SAFETY: `WAVE_FORMAT_EXTENSIBLE` with `cbSize >= 22` guarantees full extensible header.
             let ext = unsafe { core::ptr::read_unaligned(pwfx as *const WAVEFORMATEXTENSIBLE) };
             let sub = ext.sub_format;
-            sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                true
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                false
+            } else {
+                return None;
+            }
         } else {
             return None;
         };
@@ -881,7 +1183,7 @@ pub mod win_wasapi {
         }
     }
 
-    fn lookup_client_format(audio_client: usize) -> AudioFormatInfo {
+    fn lookup_client_format(audio_client: usize) -> Option<AudioFormatInfo> {
         for slot in &CLIENT_FORMATS {
             if slot.ptr.load(Ordering::Acquire) == audio_client {
                 let info = AudioFormatInfo {
@@ -891,11 +1193,11 @@ pub mod win_wasapi {
                     is_float: slot.is_float.load(Ordering::Acquire) != 0,
                 };
                 if info.is_valid() {
-                    return info;
+                    return Some(info);
                 }
             }
         }
-        default_mix_format()
+        None
     }
 
     fn lock_render_state() -> std::sync::MutexGuard<'static, RenderState> {
@@ -956,8 +1258,9 @@ pub mod win_wasapi {
         if hr >= 0 && !riid.is_null() && !ppv.is_null() {
             // SAFETY: Both `riid` and `ppv` are non-null and validated by succeeded `GetService`.
             let (id, render_ptr) = unsafe { (*riid, *ppv as usize) };
-            if id == IID_IAUDIO_RENDER_CLIENT {
-                let fmt = lookup_client_format(this as usize);
+            if id == IID_IAUDIO_RENDER_CLIENT
+                && let Some(fmt) = lookup_client_format(this as usize)
+            {
                 lock_render_state().bind_format(render_ptr, fmt);
             }
         }
@@ -1007,48 +1310,112 @@ pub mod win_wasapi {
     ) -> u32 {
         let taken = state.take_release_buffer(render_client);
         let mut out_flags = dw_flags;
-        if let Some((buf_ptr, max_frames, fmt)) = taken
+        if let Some((slot_idx, buf_ptr, max_frames, mut fmt, mut format_verified)) = taken
             && num_frames_written > 0
             && let Some(shm) = shm
             && shm.enabled.load(Ordering::Acquire) == 1
         {
             let actual_frames = num_frames_written.min(max_frames) as usize;
-            if actual_frames > 0
-                && fmt.is_valid()
-                && let Some(byte_len) = actual_frames.checked_mul(fmt.block_align())
-                && byte_len > 0
-                && byte_len <= MAX_RENDER_BUFFER_BYTES
-            {
-                let flag_silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                // SAFETY: `buf_ptr` was returned by `IAudioRenderClient::GetBuffer(max_frames)`
-                // for this exact `render_client`, `actual_frames <= max_frames`, `byte_len`
-                // passed checked multiplication and sanity bounds, and WASAPI guarantees the
-                // buffer remains exclusively writable until original `ReleaseBuffer` runs.
-                let buf_slice =
-                    unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len) };
-                let is_silent = flag_silent || buf_slice.iter().all(|&b| b == 0);
-                if state
-                    .primary
-                    .should_capture(render_client, is_silent, now_ms)
-                {
-                    let pushed = ring.push_wasapi_pcm(
-                        if flag_silent { None } else { Some(buf_slice) },
-                        actual_frames,
-                        fmt,
-                        flag_silent,
-                    );
-                    if pushed > 0 {
-                        shm.frames_captured
-                            .fetch_add(pushed as u64, Ordering::Relaxed);
-                        shm.sample_rate.store(fmt.sample_rate, Ordering::Relaxed);
-                        shm.channels
-                            .store(u32::from(fmt.channels), Ordering::Relaxed);
+            if actual_frames > 0 {
+                // Track empirical frame rate on pre-initialized clients to catch AUTOCONVERTPCM mismatches.
+                let slot = &mut state.slots[slot_idx];
+                if !slot.rate_verified {
+                    if slot.rate_probe_start_ms == 0 {
+                        slot.rate_probe_start_ms = now_ms;
+                        slot.rate_probe_frames = 0;
+                        slot.rate_probe_buffers = 0;
+                    } else {
+                        slot.rate_probe_frames = slot
+                            .rate_probe_frames
+                            .saturating_add(actual_frames as u64);
+                        slot.rate_probe_buffers = slot.rate_probe_buffers.saturating_add(1);
+                        let elapsed = now_ms.saturating_sub(slot.rate_probe_start_ms);
+                        if elapsed >= 400 && slot.rate_probe_buffers >= 12 {
+                            let measured_hz = slot.rate_probe_frames.saturating_mul(1_000) / elapsed;
+                            if let Some(snapped) =
+                                snap_measured_sample_rate(measured_hz, fmt.sample_rate)
+                            {
+                                fmt.sample_rate = snapped;
+                                slot.format.sample_rate = snapped;
+                            }
+                            slot.rate_verified = true;
+                        }
                     }
                 }
-                if shm.mute_local_speaker.load(Ordering::Acquire) == 1 {
-                    buf_slice.fill(0);
-                    out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
-                    shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
+
+                let flag_silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                if !format_verified && !flag_silent {
+                    // Safe prefix: `actual_frames * 2` bytes is strictly in-bounds even for 1ch 16-bit PCM.
+                    let probe_len = actual_frames.saturating_mul(2).min(4096);
+                    if probe_len >= 32 {
+                        // SAFETY: `buf_ptr` holds at least `actual_frames * real_block_align` bytes (>= `actual_frames * 2`).
+                        let probe =
+                            unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, probe_len) };
+                        if let Some(detected) = detect_pcm_format_from_bytes(probe, fmt) {
+                            fmt = detected;
+                            state.slots[slot_idx].format = detected;
+                            state.slots[slot_idx].format_verified = true;
+                            format_verified = true;
+                        }
+                    }
+                }
+
+                let mute_local = shm.mute_local_speaker.load(Ordering::Acquire) == 1;
+                if !format_verified {
+                    // Unverified silent buffer before first audio: push silence & flag SILENT without
+                    // writing past an unverified block_align.
+                    if state.primary.should_capture(render_client, true, now_ms) {
+                        let pushed = ring.push_wasapi_pcm(None, actual_frames, fmt, true);
+                        if pushed > 0 {
+                            shm.frames_captured
+                                .fetch_add(pushed as u64, Ordering::Relaxed);
+                            shm.sample_rate
+                                .store(decimated_sample_rate(fmt.sample_rate), Ordering::Relaxed);
+                            shm.channels
+                                .store(u32::from(fmt.channels), Ordering::Relaxed);
+                        }
+                    }
+                    if mute_local {
+                        out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+                        shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if fmt.is_valid()
+                    && let Some(byte_len) = actual_frames.checked_mul(fmt.block_align())
+                    && byte_len > 0
+                    && byte_len <= MAX_RENDER_BUFFER_BYTES
+                {
+                    // SAFETY: `buf_ptr` was returned by `IAudioRenderClient::GetBuffer(max_frames)`
+                    // for this exact `render_client`, `actual_frames <= max_frames`, `fmt` is
+                    // verified (`Initialize` hook or content classifier), `byte_len` passed checked
+                    // multiplication and sanity bounds, and WASAPI guarantees exclusive access until
+                    // original `ReleaseBuffer` runs.
+                    let buf_slice =
+                        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len) };
+                    let is_silent = flag_silent || buf_slice.iter().all(|&b| b == 0);
+                    if state
+                        .primary
+                        .should_capture(render_client, is_silent, now_ms)
+                    {
+                        let pushed = ring.push_wasapi_pcm(
+                            if flag_silent { None } else { Some(buf_slice) },
+                            actual_frames,
+                            fmt,
+                            flag_silent,
+                        );
+                        if pushed > 0 {
+                            shm.frames_captured
+                                .fetch_add(pushed as u64, Ordering::Relaxed);
+                            shm.sample_rate
+                                .store(decimated_sample_rate(fmt.sample_rate), Ordering::Relaxed);
+                            shm.channels
+                                .store(u32::from(fmt.channels), Ordering::Relaxed);
+                        }
+                    }
+                    if mute_local {
+                        buf_slice.fill(0);
+                        out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+                        shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -1158,8 +1525,10 @@ pub mod win_wasapi {
 
         if installed {
             shm.active.store(1, Ordering::Release);
-            shm.sample_rate
-                .store(DEFAULT_MIX_SR.load(Ordering::Acquire), Ordering::Relaxed);
+            shm.sample_rate.store(
+                decimated_sample_rate(DEFAULT_MIX_SR.load(Ordering::Acquire)),
+                Ordering::Relaxed,
+            );
             shm.channels
                 .store(DEFAULT_MIX_CH.load(Ordering::Acquire), Ordering::Relaxed);
             spawn_sender_thread(stop_flag);
@@ -1641,5 +2010,85 @@ mod tests {
         assert!(gate.should_capture(0xA001, true, 1200));
         assert!(gate.should_capture(0xB002, false, 1000 + PRIMARY_STREAM_SWITCH_MS + 1));
         assert!(!gate.should_capture(0xA001, false, 1000 + PRIMARY_STREAM_SWITCH_MS + 50));
+    }
+
+    #[test]
+    fn detect_pcm_format_and_192k_decimation_prevent_preinitialized_i16_crackle() {
+        use core::f32::consts::TAU;
+
+        let hint_192k_f32 = AudioFormatInfo {
+            sample_rate: 192_000,
+            channels: 2,
+            bits_per_sample: 32,
+            is_float: true,
+        };
+        let hint_48k_i16 = AudioFormatInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            is_float: false,
+        };
+
+        assert_eq!(detect_pcm_format_from_bytes(&[0u8; 256], hint_192k_f32), None);
+        assert_eq!(decimation_factor_for_rate(48_000), 1);
+        assert_eq!(decimation_factor_for_rate(96_000), 2);
+        assert_eq!(decimation_factor_for_rate(192_000), 4);
+        assert_eq!(decimated_sample_rate(192_000), 48_000);
+        assert_eq!(snap_measured_sample_rate(48_200, 192_000), Some(48_000));
+        assert_eq!(snap_measured_sample_rate(189_500, 192_000), None);
+
+        // Simulate unverified 192kHz f32 default hint receiving real 192kHz stereo i16 PCM
+        let mut raw_i16 = Vec::new();
+        for i in 0..512usize {
+            let s = ((i as f32 / 192_000.0 * 1_000.0 * TAU).sin() * 14_000.0) as i16;
+            raw_i16.extend_from_slice(&s.to_le_bytes());
+            raw_i16.extend_from_slice(&(-s).to_le_bytes());
+        }
+        let det_i16 = detect_pcm_format_from_bytes(&raw_i16[..1024], hint_192k_f32).expect("i16");
+        assert_eq!(det_i16.bits_per_sample, 16);
+        assert!(!det_i16.is_float);
+
+        // Real f32 with mismatched i16 hint
+        let mut raw_f32 = Vec::new();
+        for i in 0..256usize {
+            let s = (i as f32 / 192_000.0 * 880.0 * TAU).sin() * 0.4;
+            raw_f32.extend_from_slice(&s.to_le_bytes());
+            raw_f32.extend_from_slice(&(-s).to_le_bytes());
+        }
+        let det_f32 = detect_pcm_format_from_bytes(&raw_f32[..1024], hint_48k_i16).expect("f32");
+        assert_eq!(det_f32.bits_per_sample, 32);
+        assert!(det_f32.is_float);
+
+        // End-to-end process_render_release_buffer with guard canary past real i16 buffer!
+        #[cfg(windows)]
+        {
+            use core::mem::MaybeUninit;
+            use virt_input_protocol::audio::AudioTapSharedState;
+            use win_wasapi::{RenderState, process_render_release_buffer};
+
+            let mut mem = MaybeUninit::<AudioTapSharedState>::zeroed();
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(true, true, 0);
+
+            let ring = LockFreeAudioTapRing::new();
+            let mut st = RenderState::new();
+            // Allocate 512 frames of i16 (2048 bytes) + 2048-byte 0xAA canary tail that MUST stay untouched!
+            let mut buf = raw_i16.clone();
+            buf.extend_from_slice(&[0xAAu8; 2048]);
+            st.record_get_buffer(0xC001, buf.as_mut_ptr() as usize, 512, hint_192k_f32);
+            let flags = process_render_release_buffer(&mut st, &ring, Some(shm), 0xC001, 512, 0, 100);
+            assert_ne!(flags & 0x2, 0);
+            assert!(buf[..2048].iter().all(|&b| b == 0), "real i16 buffer silenced");
+            assert!(
+                buf[2048..].iter().all(|&b| b == 0xAA),
+                "canary past real i16 buffer must NEVER be overwritten!"
+            );
+            assert_eq!(ring.sample_rate(), 48_000);
+            assert_eq!(ring.available_frames(), 128);
+            let mut out = Vec::new();
+            ring.pop_stereo_i16(&mut out, 256);
+            let peak_l = out.iter().step_by(2).map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak_l > 12_000, "clean 1 kHz sine preserved (got {peak_l})");
+        }
     }
 }
