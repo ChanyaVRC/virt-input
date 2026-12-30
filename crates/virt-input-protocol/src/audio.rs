@@ -29,11 +29,6 @@ pub fn audio_shm_name_with_prefix(prefix: &str, pid: u32) -> String {
     format!("Local\\{prefix}Audio_{pid}")
 }
 
-/// Formats the default Windows named shared-memory path for [`AudioTapSharedState`].
-pub fn audio_shm_name_for_pid(pid: u32) -> String {
-    audio_shm_name_with_prefix(crate::DEFAULT_IPC_PREFIX, pid)
-}
-
 /// Fixed-width `#[repr(C)]` shared-memory layout for optional Pre-Mute WASAPI Audio Tap
 /// configuration (host -> DLL) and live telemetry (DLL -> host).
 ///

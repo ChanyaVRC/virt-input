@@ -167,16 +167,6 @@ pub fn event_name_with_prefix(prefix: &str, pid: u32) -> String {
     format!("Local\\{prefix}Evt_{pid}")
 }
 
-/// Formats the default Windows named shared-memory path (`Local\VirtInput_<pid>`).
-pub fn shm_name_for_pid(pid: u32) -> String {
-    shm_name_with_prefix(DEFAULT_IPC_PREFIX, pid)
-}
-
-/// Formats the default Windows named wake-event path (`Local\VirtInputEvt_<pid>`).
-pub fn event_name_for_pid(pid: u32) -> String {
-    event_name_with_prefix(DEFAULT_IPC_PREFIX, pid)
-}
-
 // =============================================================================
 // Fixed-Width Event Slot & Shared State (v3)
 // =============================================================================
@@ -674,9 +664,18 @@ mod tests {
         assert_eq!(decode_normalized_q16(0, 2), 0);
         assert_eq!(decode_normalized_q16(32_768, 2), 1);
         assert_eq!(decode_normalized_q16(65_535, 2), 1);
-        assert_eq!(shm_name_for_pid(42), "Local\\VirtInput_42");
-        assert_eq!(event_name_for_pid(42), "Local\\VirtInputEvt_42");
-        assert_eq!(audio_shm_name_for_pid(42), "Local\\VirtInputAudio_42");
+        assert_eq!(
+            shm_name_with_prefix(DEFAULT_IPC_PREFIX, 42),
+            "Local\\VirtInput_42"
+        );
+        assert_eq!(
+            event_name_with_prefix(DEFAULT_IPC_PREFIX, 42),
+            "Local\\VirtInputEvt_42"
+        );
+        assert_eq!(
+            audio_shm_name_with_prefix(DEFAULT_IPC_PREFIX, 42),
+            "Local\\VirtInputAudio_42"
+        );
         assert_eq!(shm_name_with_prefix("Custom", 7), "Local\\Custom_7");
     }
 
