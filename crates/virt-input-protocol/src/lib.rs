@@ -1031,4 +1031,89 @@ mod tests {
         assert_eq!(v2.right_motor_speed, 4000);
         assert_eq!(v2.seq, 2);
     }
+
+    #[test]
+    fn gamepad_seqlock_rejects_odd_header_and_prevents_torn_reads_under_contention() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let shm = Arc::new({
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where all-zero is valid.
+            let s = unsafe { mem.assume_init_mut() };
+            s.init_fresh(0x1234, 0, 0);
+            // SAFETY: Same reason; move initialized SharedVirtInputState out.
+            unsafe { mem.assume_init() }
+        });
+
+        let state_a = GamepadState {
+            buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_START,
+            left_trigger: 11,
+            right_trigger: 22,
+            thumb_lx: 1111,
+            thumb_ly: 2222,
+            thumb_rx: 3333,
+            thumb_ry: 4444,
+        };
+        let state_b = GamepadState {
+            buttons: GAMEPAD_BTN_B | GAMEPAD_BTN_Y,
+            left_trigger: 200,
+            right_trigger: 250,
+            thumb_lx: -1111,
+            thumb_ly: -2222,
+            thumb_rx: -3333,
+            thumb_ry: -4444,
+        };
+
+        // Permanently odd header (in-flight / crashed writer) must never return torn data or hang
+        shm.set_gamepad_state(0, state_a);
+        let prev = shm.ext_reserved[0].load(Ordering::Acquire);
+        assert_eq!(prev & 1, 0, "committed seqlock header must be even");
+        shm.ext_reserved[0].store(prev | 1, Ordering::Release);
+        assert_eq!(shm.read_gamepad_state(0), None);
+        shm.ext_reserved[0].store(prev, Ordering::Release);
+        assert_eq!(shm.read_gamepad_state(0), Some((1, state_a)));
+
+        // Concurrent writer/reader stress: zero torn reads, strictly monotonic packet_number
+        let done = Arc::new(AtomicBool::new(false));
+        let w_shm = Arc::clone(&shm);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 0..40_000u32 {
+                w_shm.set_gamepad_state(0, if i & 1 == 0 { state_a } else { state_b });
+            }
+            w_done.store(true, Ordering::Release);
+        });
+
+        let mut prev_pkt = 0u32;
+        let mut prev_state: Option<GamepadState> = None;
+        let mut reads = 0u32;
+        while !done.load(Ordering::Acquire) || reads < 100 {
+            if let Some((pkt, st)) = shm.read_gamepad_state(0) {
+                assert!(
+                    st == state_a || st == state_b,
+                    "torn gamepad state read: {st:?}"
+                );
+                assert!(
+                    pkt >= prev_pkt,
+                    "packet_number went backwards: {pkt} < {prev_pkt}"
+                );
+                if let Some(last) = prev_state
+                    && st != last
+                {
+                    assert!(
+                        pkt > prev_pkt,
+                        "state changed without packet_number bump: {pkt} == {prev_pkt}"
+                    );
+                }
+                prev_pkt = pkt;
+                prev_state = Some(st);
+                reads += 1;
+            }
+        }
+        writer.join().expect("writer thread panicked");
+        assert!(reads >= 100);
+    }
 }

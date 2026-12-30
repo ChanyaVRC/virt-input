@@ -4,7 +4,7 @@
 //! Zero change to `SharedVirtInputState` v3 binary size (`4,864` bytes) or field offsets.
 
 use crate::SharedVirtInputState;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{Ordering, fence};
 
 /// Maximum XInput controller slots (`0..4`).
 pub const XUSER_MAX_COUNT: u32 = 4;
@@ -113,19 +113,31 @@ impl SharedVirtInputState {
         }
     }
 
+    fn write_gamepad_slot(&self, base: usize, connected: bool, words: Option<(u64, u64)>) {
+        let prev = self.ext_reserved[base].load(Ordering::Acquire);
+        let prev_seq = (prev as u32) & !1u32;
+        let next_even = match prev_seq.wrapping_add(2) {
+            0 => 2,
+            n => n,
+        };
+        let next_hdr = u64::from(next_even) | if connected { HEADER_CONNECTED_BIT } else { 0 };
+        if let Some((w0, w1)) = words {
+            let odd_hdr = u64::from(prev_seq | 1) | (prev & HEADER_CONNECTED_BIT);
+            self.ext_reserved[base].store(odd_hdr, Ordering::Release);
+            fence(Ordering::Release);
+            self.ext_reserved[base + 1].store(w0, Ordering::Relaxed);
+            self.ext_reserved[base + 2].store(w1, Ordering::Relaxed);
+        }
+        self.ext_reserved[base].store(next_hdr, Ordering::Release);
+    }
+
     /// Sets whether virtual controller slot `user_index` (`0..4`) is connected.
     pub fn set_gamepad_connected(&self, user_index: u32, connected: bool) {
         let Some(base) = Self::gamepad_base(user_index) else {
             return;
         };
-        let prev = self.ext_reserved[base].load(Ordering::Acquire);
-        let next_pkt = ((prev & 0xFFFF_FFFF) as u32).wrapping_add(1).max(1);
-        let next_hdr = u64::from(next_pkt) | if connected { HEADER_CONNECTED_BIT } else { 0 };
-        if !connected {
-            self.ext_reserved[base + 1].store(0, Ordering::Relaxed);
-            self.ext_reserved[base + 2].store(0, Ordering::Relaxed);
-        }
-        self.ext_reserved[base].store(next_hdr, Ordering::Release);
+        let words = (!connected).then_some((0, 0));
+        self.write_gamepad_slot(base, connected, words);
     }
 
     /// Returns `true` iff virtual controller slot `user_index` (`0..4`) is connected.
@@ -142,12 +154,7 @@ impl SharedVirtInputState {
         let Some(base) = Self::gamepad_base(user_index) else {
             return;
         };
-        let prev = self.ext_reserved[base].load(Ordering::Acquire);
-        let next_pkt = ((prev & 0xFFFF_FFFF) as u32).wrapping_add(1).max(1);
-        self.ext_reserved[base + 1].store(pack_word0(state), Ordering::Relaxed);
-        self.ext_reserved[base + 2].store(pack_word1(state), Ordering::Relaxed);
-        let next_hdr = u64::from(next_pkt) | HEADER_CONNECTED_BIT;
-        self.ext_reserved[base].store(next_hdr, Ordering::Release);
+        self.write_gamepad_slot(base, true, Some((pack_word0(state), pack_word1(state))));
     }
 
     /// Resets buttons, triggers, and sticks for `user_index` to neutral while keeping its
@@ -156,12 +163,9 @@ impl SharedVirtInputState {
         let Some(base) = Self::gamepad_base(user_index) else {
             return;
         };
-        let prev = self.ext_reserved[base].load(Ordering::Acquire);
-        let connected = prev & HEADER_CONNECTED_BIT;
-        let next_pkt = ((prev & 0xFFFF_FFFF) as u32).wrapping_add(1).max(1);
-        self.ext_reserved[base + 1].store(0, Ordering::Relaxed);
-        self.ext_reserved[base + 2].store(0, Ordering::Relaxed);
-        self.ext_reserved[base].store(u64::from(next_pkt) | connected, Ordering::Release);
+        let connected =
+            (self.ext_reserved[base].load(Ordering::Acquire) & HEADER_CONNECTED_BIT) != 0;
+        self.write_gamepad_slot(base, connected, Some((0, 0)));
     }
 
     /// Resets all 4 virtual controller slots to neutral inputs while preserving connection state.
@@ -175,33 +179,44 @@ impl SharedVirtInputState {
 
     /// Disconnects and clears all 4 virtual controller slots (used on detach / reset).
     pub fn disconnect_all_gamepads(&self) {
-        for slot in &self.ext_reserved {
-            slot.store(0, Ordering::Release);
+        for idx in 0..XUSER_MAX_COUNT {
+            let base = (idx as usize) * WORDS_PER_USER;
+            self.write_gamepad_slot(base, false, Some((0, 0)));
+            self.ext_reserved[base + 3].store(0, Ordering::Release);
         }
     }
 
     /// Reads `(packet_number, GamepadState)` for `user_index` (`0..4`) if connected.
     pub fn read_gamepad_state(&self, user_index: u32) -> Option<(u32, GamepadState)> {
         let base = Self::gamepad_base(user_index)?;
-        for _ in 0..4 {
+        for attempt in 0..512 {
             let h1 = self.ext_reserved[base].load(Ordering::Acquire);
+            if (h1 & 1) != 0 {
+                if attempt < 64 {
+                    core::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
             if (h1 & HEADER_CONNECTED_BIT) == 0 {
                 return None;
             }
-            let w0 = self.ext_reserved[base + 1].load(Ordering::Acquire);
-            let w1 = self.ext_reserved[base + 2].load(Ordering::Acquire);
-            let h2 = self.ext_reserved[base].load(Ordering::Acquire);
+            let w0 = self.ext_reserved[base + 1].load(Ordering::Relaxed);
+            let w1 = self.ext_reserved[base + 2].load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let h2 = self.ext_reserved[base].load(Ordering::Relaxed);
             if h1 == h2 {
-                return Some(((h1 & 0xFFFF_FFFF) as u32, unpack_state(w0, w1)));
+                let packet_number = ((h1 & 0xFFFF_FFFF) as u32) >> 1;
+                return Some((packet_number, unpack_state(w0, w1)));
+            }
+            if attempt < 64 {
+                core::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
             }
         }
-        let h = self.ext_reserved[base].load(Ordering::Acquire);
-        if (h & HEADER_CONNECTED_BIT) == 0 {
-            return None;
-        }
-        let w0 = self.ext_reserved[base + 1].load(Ordering::Acquire);
-        let w1 = self.ext_reserved[base + 2].load(Ordering::Acquire);
-        Some(((h & 0xFFFF_FFFF) as u32, unpack_state(w0, w1)))
+        None
     }
 
     /// Records rumble motor speeds sent by the target process via `XInputSetState`.
