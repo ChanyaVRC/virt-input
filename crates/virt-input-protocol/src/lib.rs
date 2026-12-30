@@ -1104,13 +1104,16 @@ mod tests {
         shm.ext_reserved[0].store(prev, Ordering::Release);
         assert_eq!(shm.read_gamepad_state(0), Some((1, state_a)));
 
-        // Concurrent writer/reader stress: zero torn reads, strictly monotonic packet_number
+        // Concurrent writer/reader stress: zero torn reads, strictly monotonic packet_number,
+        // and connection bit must remain stable during in-flight odd-header updates (both
+        // connected slot 0 and disconnected slot 1).
         let done = Arc::new(AtomicBool::new(false));
         let w_shm = Arc::clone(&shm);
         let w_done = Arc::clone(&done);
         let writer = std::thread::spawn(move || {
             for i in 0..40_000u32 {
                 w_shm.set_gamepad_state(0, if i & 1 == 0 { state_a } else { state_b });
+                w_shm.set_gamepad_connected(1, false);
             }
             w_done.store(true, Ordering::Release);
         });
@@ -1119,27 +1122,36 @@ mod tests {
         let mut prev_state: Option<GamepadState> = None;
         let mut reads = 0u32;
         while !done.load(Ordering::Acquire) || reads < 100 {
-            if let Some((pkt, st)) = shm.read_gamepad_state(0) {
+            assert!(
+                shm.is_gamepad_connected(0),
+                "connected slot 0 must never appear disconnected mid-write"
+            );
+            assert!(
+                !shm.is_gamepad_connected(1),
+                "disconnected slot 1 must never appear connected mid-write"
+            );
+            let (pkt, st) = shm
+                .read_gamepad_state(0)
+                .expect("connected slot 0 must never read None during seqlock writes");
+            assert!(
+                st == state_a || st == state_b,
+                "torn gamepad state read: {st:?}"
+            );
+            assert!(
+                pkt >= prev_pkt,
+                "packet_number went backwards: {pkt} < {prev_pkt}"
+            );
+            if let Some(last) = prev_state
+                && st != last
+            {
                 assert!(
-                    st == state_a || st == state_b,
-                    "torn gamepad state read: {st:?}"
+                    pkt > prev_pkt,
+                    "state changed without packet_number bump: {pkt} == {prev_pkt}"
                 );
-                assert!(
-                    pkt >= prev_pkt,
-                    "packet_number went backwards: {pkt} < {prev_pkt}"
-                );
-                if let Some(last) = prev_state
-                    && st != last
-                {
-                    assert!(
-                        pkt > prev_pkt,
-                        "state changed without packet_number bump: {pkt} == {prev_pkt}"
-                    );
-                }
-                prev_pkt = pkt;
-                prev_state = Some(st);
-                reads += 1;
             }
+            prev_pkt = pkt;
+            prev_state = Some(st);
+            reads += 1;
         }
         writer.join().expect("writer thread panicked");
         assert!(reads >= 100);
