@@ -15,8 +15,6 @@ mod dinput_hook;
 #[cfg(windows)]
 mod xinput_hook;
 
-pub use virt_input_protocol as protocol;
-
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 #[cfg_attr(test, allow(dead_code, unused_imports))]
@@ -48,6 +46,8 @@ pub(crate) mod win_hook {
 
     const DLL_PROCESS_ATTACH: DWORD = 1;
     const DLL_PROCESS_DETACH: DWORD = 0;
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: DWORD = 0x0000_0001;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: DWORD = 0x0000_0004;
 
     const FILE_MAP_ALL_ACCESS: DWORD = 0x000F_001F;
     const SYNCHRONIZE: DWORD = 0x0010_0000;
@@ -218,6 +218,11 @@ pub(crate) mod win_hook {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: DWORD,
+            lp_module_name: *const u16,
+            ph_module: *mut HMODULE,
+        ) -> BOOL;
         fn DisableThreadLibraryCalls(h_lib_module: HMODULE) -> BOOL;
         fn CreateThread(
             lp_thread_attributes: *const c_void,
@@ -299,16 +304,49 @@ pub(crate) mod win_hook {
         ) -> UINT;
     }
 
-    // Global hook & SHM lifecycle state (all atomic; zero `static mut`).
+    // Global hook & SHM lifecycle state (all atomic / mutex-guarded; zero `static mut`).
     static SHM_PTR: AtomicPtr<SharedVirtInputState> = AtomicPtr::new(null_mut());
     static SHM_CLOSING: AtomicBool = AtomicBool::new(false);
     static IN_FLIGHT_DETOURS: AtomicUsize = AtomicUsize::new(0);
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    /// Per-HWND original `WndProc` table so overlay chains and retargeting never clobber
+    /// another window's original procedure or re-subclass an already-hooked HWND.
+    static WNDPROC_MAP: Mutex<Vec<(HWND, isize)>> = Mutex::new(Vec::new());
     static MOUSE_RAW_DEVICE: AtomicIsize = AtomicIsize::new(0x10001);
     static KEYBOARD_RAW_DEVICE: AtomicIsize = AtomicIsize::new(0x10002);
     static LATE_ACTIVATE_SENT: AtomicBool = AtomicBool::new(false);
+
+    fn lookup_orig_wndproc(hwnd: HWND) -> isize {
+        let map = WNDPROC_MAP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.iter()
+            .find_map(|&(h, orig)| (h == hwnd).then_some(orig))
+            .unwrap_or(0)
+    }
+
+    fn set_orig_wndproc(hwnd: HWND, orig: isize) {
+        let mut map = WNDPROC_MAP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.iter_mut().find(|(h, _)| *h == hwnd) {
+            entry.1 = orig;
+        } else {
+            map.push((hwnd, orig));
+        }
+    }
+
+    fn remove_orig_wndproc(hwnd: HWND) -> isize {
+        let mut map = WNDPROC_MAP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = map.iter().position(|(h, _)| *h == hwnd) {
+            map.swap_remove(pos).1
+        } else {
+            0
+        }
+    }
 
     // Thread-local re-entrant stack of synthetic RawInput packets (eliminates `static mut` UB).
     thread_local! {
@@ -541,27 +579,6 @@ pub(crate) mod win_hook {
             VK_SHIFT => shm.set_key_down(VK_LSHIFT, down),
             VK_CONTROL => shm.set_key_down(VK_LCONTROL, down),
             VK_MENU => shm.set_key_down(VK_LMENU, down),
-            VK_LSHIFT | VK_RSHIFT => {
-                let any = (shm.key_states[VK_LSHIFT].load(Ordering::Acquire)
-                    | shm.key_states[VK_RSHIFT].load(Ordering::Acquire))
-                    & 0x80
-                    != 0;
-                shm.set_key_down(VK_SHIFT, any);
-            }
-            VK_LCONTROL | VK_RCONTROL => {
-                let any = (shm.key_states[VK_LCONTROL].load(Ordering::Acquire)
-                    | shm.key_states[VK_RCONTROL].load(Ordering::Acquire))
-                    & 0x80
-                    != 0;
-                shm.set_key_down(VK_CONTROL, any);
-            }
-            VK_LMENU | VK_RMENU => {
-                let any = (shm.key_states[VK_LMENU].load(Ordering::Acquire)
-                    | shm.key_states[VK_RMENU].load(Ordering::Acquire))
-                    & 0x80
-                    != 0;
-                shm.set_key_down(VK_MENU, any);
-            }
             _ => {}
         }
     }
@@ -1049,7 +1066,7 @@ pub(crate) mod win_hook {
                     })
                     .sum();
                 // SAFETY: `pcb_size` was checked non-null above.
-                unsafe { *pcb_size = total as UINT };
+                unsafe { *pcb_size = total.max(size_of::<RAWINPUT>()) as UINT };
                 return 0;
             }
             if q.is_empty() {
@@ -1391,6 +1408,9 @@ pub(crate) mod win_hook {
         (x, y)
     }
 
+    /// Returns `true` when `EVT_RETARGET_HWND` switched the target window to a different `HWND`
+    /// and the caller must stop draining further events in this window's batch.
+    ///
     /// # Safety
     /// Must run on the UI thread owning `hwnd` with a valid original `WndProc` pointer `orig`.
     unsafe fn dispatch_single_event_on_ui_thread(
@@ -1398,7 +1418,7 @@ pub(crate) mod win_hook {
         hwnd: HWND,
         shm: &SharedVirtInputState,
         evt: VirtInputEvent,
-    ) {
+    ) -> bool {
         if evt.kind != EVT_ACTIVATE_WINDOW
             && evt.kind != EVT_RELEASE_ALL
             && evt.kind != EVT_RETARGET_HWND
@@ -1479,9 +1499,10 @@ pub(crate) mod win_hook {
                         );
                         CallWindowProcW(orig, hwnd, WM_MOUSEMOVE, wp, make_lparam(cx, cy));
                     }
-                    let dx = (sx - prev_x).clamp(-2000, 2000);
-                    let dy = (sy - prev_y).clamp(-2000, 2000);
+                    let dx = sx.saturating_sub(prev_x).clamp(-2000, 2000);
+                    let dy = sy.saturating_sub(prev_y).clamp(-2000, 2000);
                     if dx != 0 || dy != 0 {
+                        crate::dinput_hook::win_dinput::record_mouse_delta(dx, dy, 0);
                         dispatch_synth_raw_mouse(orig, hwnd, 0, 0, dx, dy);
                     }
                 }
@@ -1621,43 +1642,52 @@ pub(crate) mod win_hook {
                     dispatch_synth_raw_mouse(orig, hwnd, ri_flag, 0, 0, 0);
                 }
             }
-            EVT_MOUSE_WHEEL => {
-                let (sx, sy, _cx, _cy) = resolve_mouse_coords(hwnd, evt.flags, evt.arg0, evt.arg1);
-                shm.cursor_screen_x.store(sx, Ordering::Release);
-                shm.cursor_screen_y.store(sy, Ordering::Release);
-                let wp = mouse_wparam_from_shm(shm) | (((evt.arg2 as i16 as u16) as usize) << 16);
+            EVT_MOUSE_WHEEL | EVT_MOUSE_HWHEEL => {
+                let is_hwheel = evt.kind == EVT_MOUSE_HWHEEL;
+                let (sx, sy, cx, cy) = if (evt.flags & EVT_FLAG_USE_LIVE_CURSOR) != 0 {
+                    let lx = shm.cursor_screen_x.load(Ordering::Acquire);
+                    let ly = shm.cursor_screen_y.load(Ordering::Acquire);
+                    let mut pt = POINT { x: lx, y: ly };
+                    // SAFETY: `pt` is a valid stack `POINT`.
+                    unsafe { ScreenToClient(hwnd, &mut pt) };
+                    (lx, ly, pt.x, pt.y)
+                } else {
+                    let (sx, sy, cx, cy) =
+                        resolve_mouse_coords(hwnd, evt.flags, evt.arg0, evt.arg1);
+                    shm.cursor_screen_x.store(sx, Ordering::Release);
+                    shm.cursor_screen_y.store(sy, Ordering::Release);
+                    (sx, sy, cx, cy)
+                };
+                let delta = evt.arg2.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let wp = mouse_wparam_from_shm(shm) | (((delta as u16) as usize) << 16);
                 let lp = make_lparam(sx, sy);
-                crate::dinput_hook::win_dinput::record_mouse_delta(0, 0, evt.arg2);
-                // SAFETY: Calling original WndProc synchronously on UI thread (`WM_MOUSEWHEEL` uses screen coords).
-                unsafe {
-                    CallWindowProcW(orig, hwnd, WM_MOUSEWHEEL, wp, lp);
-                    dispatch_synth_raw_mouse(
-                        orig,
-                        hwnd,
-                        RI_MOUSE_WHEEL,
-                        evt.arg2 as i16 as WORD,
-                        0,
-                        0,
-                    );
+                if !is_hwheel {
+                    crate::dinput_hook::win_dinput::record_mouse_delta(0, 0, delta as i32);
                 }
-            }
-            EVT_MOUSE_HWHEEL => {
-                let (sx, sy, _cx, _cy) = resolve_mouse_coords(hwnd, evt.flags, evt.arg0, evt.arg1);
-                shm.cursor_screen_x.store(sx, Ordering::Release);
-                shm.cursor_screen_y.store(sy, Ordering::Release);
-                let wp = mouse_wparam_from_shm(shm) | (((evt.arg2 as i16 as u16) as usize) << 16);
-                let lp = make_lparam(sx, sy);
-                // SAFETY: Calling original WndProc synchronously on UI thread (`WM_MOUSEHWHEEL` uses screen coords).
+                let (dest_hwnd, _, _) = if route_child_windows_enabled(shm) {
+                    resolve_deepest_child(hwnd, cx, cy)
+                } else {
+                    (hwnd, cx, cy)
+                };
+                let msg = if is_hwheel {
+                    WM_MOUSEHWHEEL
+                } else {
+                    WM_MOUSEWHEEL
+                };
+                let ri_flag = if is_hwheel {
+                    RI_MOUSE_HWHEEL
+                } else {
+                    RI_MOUSE_WHEEL
+                };
+                // SAFETY: Calling original WndProc or child `SendMessageW` synchronously on UI
+                // thread (`WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` always carry screen coords in `lParam`).
                 unsafe {
-                    CallWindowProcW(orig, hwnd, WM_MOUSEHWHEEL, wp, lp);
-                    dispatch_synth_raw_mouse(
-                        orig,
-                        hwnd,
-                        RI_MOUSE_HWHEEL,
-                        evt.arg2 as i16 as WORD,
-                        0,
-                        0,
-                    );
+                    if dest_hwnd != hwnd {
+                        SendMessageW(dest_hwnd, msg, wp, lp);
+                    } else {
+                        CallWindowProcW(orig, hwnd, msg, wp, lp);
+                    }
+                    dispatch_synth_raw_mouse(orig, hwnd, ri_flag, delta as WORD, 0, 0);
                 }
             }
             EVT_KEY_DOWN => {
@@ -1753,44 +1783,72 @@ pub(crate) mod win_hook {
                 };
                 // SAFETY: Valid stack `POINT`.
                 unsafe { ScreenToClient(hwnd, &mut pt) };
-                let lp_mouse = make_lparam(pt.x, pt.y);
+                let (mouse_dest, mouse_cx, mouse_cy) = if route_child_windows_enabled(shm) {
+                    resolve_deepest_child(hwnd, pt.x, pt.y)
+                } else {
+                    (hwnd, pt.x, pt.y)
+                };
+                let lp_mouse = make_lparam(mouse_cx, mouse_cy);
+                let child_focus = active_child_focus_hwnd(shm, hwnd);
+                let has_lr_shift = ((shm.key_states[VK_LSHIFT].load(Ordering::Acquire)
+                    | shm.key_states[VK_RSHIFT].load(Ordering::Acquire))
+                    & 0x80)
+                    != 0;
+                let has_lr_ctrl = ((shm.key_states[VK_LCONTROL].load(Ordering::Acquire)
+                    | shm.key_states[VK_RCONTROL].load(Ordering::Acquire))
+                    & 0x80)
+                    != 0;
+                let has_lr_menu = ((shm.key_states[VK_LMENU].load(Ordering::Acquire)
+                    | shm.key_states[VK_RMENU].load(Ordering::Acquire))
+                    & 0x80)
+                    != 0;
+
                 for (vk, slot) in shm.key_states.iter().enumerate() {
-                    if (slot.load(Ordering::Acquire) & 0x80) != 0 {
-                        slot.store(0, Ordering::Release);
-                        // SAFETY: Calling original WndProc synchronously on UI thread.
-                        unsafe {
-                            match vk {
-                                VK_LBUTTON => {
-                                    CallWindowProcW(orig, hwnd, WM_LBUTTONUP, 0, lp_mouse);
+                    if (slot.load(Ordering::Acquire) & 0x80) == 0 {
+                        continue;
+                    }
+                    slot.store(0, Ordering::Release);
+                    // Avoid emitting duplicate generic modifier WM_KEYUP when L/R is also set.
+                    if (vk == VK_SHIFT && has_lr_shift)
+                        || (vk == VK_CONTROL && has_lr_ctrl)
+                        || (vk == VK_MENU && has_lr_menu)
+                    {
+                        continue;
+                    }
+                    // SAFETY: Calling original WndProc or child `SendMessageW` synchronously on UI thread.
+                    unsafe {
+                        match vk {
+                            VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2 => {
+                                let (msg, wp, ri_flag) = match vk {
+                                    VK_RBUTTON => (WM_RBUTTONUP, 0usize, RI_MOUSE_RIGHT_BUTTON_UP),
+                                    VK_MBUTTON => (WM_MBUTTONUP, 0usize, RI_MOUSE_MIDDLE_BUTTON_UP),
+                                    VK_XBUTTON1 => {
+                                        (WM_XBUTTONUP, XBUTTON1 << 16, RI_MOUSE_BUTTON_4_UP)
+                                    }
+                                    VK_XBUTTON2 => {
+                                        (WM_XBUTTONUP, XBUTTON2 << 16, RI_MOUSE_BUTTON_5_UP)
+                                    }
+                                    _ => (WM_LBUTTONUP, 0usize, RI_MOUSE_LEFT_BUTTON_UP),
+                                };
+                                if mouse_dest != hwnd {
+                                    SendMessageW(mouse_dest, msg, wp, lp_mouse);
+                                } else {
+                                    CallWindowProcW(orig, hwnd, msg, wp, lp_mouse);
                                 }
-                                VK_RBUTTON => {
-                                    CallWindowProcW(orig, hwnd, WM_RBUTTONUP, 0, lp_mouse);
+                                dispatch_synth_raw_mouse(orig, hwnd, ri_flag, 0, 0, 0);
+                            }
+                            _ => {
+                                let (wm_vk, scan, force_ext) =
+                                    canonical_modifier_wm_vk_and_scan(vk as u32, 0);
+                                let lp = build_key_lparam(wm_vk, scan, force_ext, true, false);
+                                if let Some(child) = child_focus {
+                                    SendMessageW(child, WM_KEYUP, wm_vk as WPARAM, lp);
+                                } else {
+                                    CallWindowProcW(orig, hwnd, WM_KEYUP, wm_vk as WPARAM, lp);
                                 }
-                                VK_MBUTTON => {
-                                    CallWindowProcW(orig, hwnd, WM_MBUTTONUP, 0, lp_mouse);
-                                }
-                                VK_XBUTTON1 => {
-                                    CallWindowProcW(
-                                        orig,
-                                        hwnd,
-                                        WM_XBUTTONUP,
-                                        XBUTTON1 << 16,
-                                        lp_mouse,
-                                    );
-                                }
-                                VK_XBUTTON2 => {
-                                    CallWindowProcW(
-                                        orig,
-                                        hwnd,
-                                        WM_XBUTTONUP,
-                                        XBUTTON2 << 16,
-                                        lp_mouse,
-                                    );
-                                }
-                                _ => {
-                                    let lp = build_key_lparam(vk as u32, 0, false, true, false);
-                                    CallWindowProcW(orig, hwnd, WM_KEYUP, vk as WPARAM, lp);
-                                }
+                                dispatch_synth_raw_key(
+                                    orig, hwnd, wm_vk, scan, force_ext, true, false,
+                                );
                             }
                         }
                     }
@@ -1807,11 +1865,25 @@ pub(crate) mod win_hook {
                 let next_hwnd = lo | (hi << 32);
                 if next_hwnd != 0 {
                     shm.target_hwnd.store(next_hwnd, Ordering::Release);
+                    VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
+                    LATE_ACTIVATE_SENT.store(false, Ordering::Release);
+                    let next_native = u64_to_hwnd(next_hwnd);
+                    if next_native != hwnd {
+                        ensure_wndproc_subclassed(shm, next_native);
+                        // SAFETY: `IsWindow` validates arbitrary `HWND` values.
+                        if shm.has_pending_events() && unsafe { IsWindow(next_native) } != 0 {
+                            // SAFETY: `next_native` validated by `IsWindow`; posting wake msg.
+                            unsafe { PostMessageW(next_native, WM_VIRT_INPUT_DISPATCH, 0, 0) };
+                        }
+                        shm.injected_events_count.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
                 }
             }
             _ => {}
         }
         shm.injected_events_count.fetch_add(1, Ordering::Relaxed);
+        false
     }
 
     unsafe extern "system" fn hook_wndproc(
@@ -1820,15 +1892,16 @@ pub(crate) mod win_hook {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+        let orig = lookup_orig_wndproc(hwnd);
         if orig == 0 {
             // SAFETY: Fallback to standard Win32 default window procedure.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
         if msg == WM_NCDESTROY {
+            safe_unsubclass_window(hwnd);
+            remove_orig_wndproc(hwnd);
             if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
-                safe_unsubclass_window(hwnd);
                 SUBCLASSED_HWND.store(0, Ordering::Release);
                 VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
                 if let Some(shm) = acquire_shm_guard(false) {
@@ -1852,14 +1925,22 @@ pub(crate) mod win_hook {
 
         if msg == WM_VIRT_INPUT_DISPATCH {
             if let Some(shm) = acquire_shm_guard(false) {
+                let target = u64_to_hwnd(shm.target_hwnd.load(Ordering::Acquire));
+                if target != 0 && target != hwnd {
+                    return 0;
+                }
                 let mut processed = 0usize;
                 while processed < EVENT_RING_CAP {
                     let Some(evt) = shm.pop_event() else {
                         break;
                     };
                     // SAFETY: Executing on `hwnd`'s UI thread with valid `orig`.
-                    unsafe { dispatch_single_event_on_ui_thread(orig, hwnd, &shm, evt) };
+                    let stop_batch =
+                        unsafe { dispatch_single_event_on_ui_thread(orig, hwnd, &shm, evt) };
                     processed += 1;
+                    if stop_batch {
+                        break;
+                    }
                 }
             }
             return 0;
@@ -1887,7 +1968,7 @@ pub(crate) mod win_hook {
     // Hook Installation & Background Watcher Thread
     // =========================================================================
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
+    pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(core::iter::once(0)).collect()
     }
 
@@ -2084,22 +2165,30 @@ pub(crate) mod win_hook {
     }
 
     /// Restores `GWLP_WNDPROC` only if `hook_wndproc` is still the head of the subclass chain.
-    /// If another overlay chained on top of us, leaves `ORIG_WNDPROC` intact as a passthrough
-    /// forwarder so we never break external subclass chains.
+    /// If another overlay chained on top of us, leaves `(hwnd, prev_orig)` in `WNDPROC_MAP` so
+    /// `hook_wndproc` keeps forwarding `hwnd`'s messages cleanly as a passthrough.
     fn safe_unsubclass_window(hwnd: HWND) {
         if hwnd == 0 {
             return;
         }
+        let prev_orig = lookup_orig_wndproc(hwnd);
+        if prev_orig == 0 {
+            return;
+        }
         let our_proc = hook_wndproc as *const () as isize;
         // SAFETY: `IsWindow` & `GetWindowLongPtrW` safely validate `hwnd`.
-        let is_chain_head =
-            unsafe { IsWindow(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == our_proc };
+        let is_valid = unsafe { IsWindow(hwnd) != 0 };
+        if !is_valid {
+            remove_orig_wndproc(hwnd);
+            return;
+        }
+        // SAFETY: `hwnd` was validated by `IsWindow`.
+        let is_chain_head = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == our_proc };
         if is_chain_head {
-            let prev_orig = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
-            if prev_orig != 0 {
-                // SAFETY: `hook_wndproc` is confirmed chain head; restoring previous WndProc.
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_orig) };
-            }
+            // SAFETY: `hook_wndproc` is confirmed chain head; restore previous WndProc BEFORE
+            // removing our table entry so concurrent UI-thread messages never see `orig == 0`.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_orig) };
+            remove_orig_wndproc(hwnd);
         }
     }
 
@@ -2109,27 +2198,56 @@ pub(crate) mod win_hook {
             return;
         }
         let current = SUBCLASSED_HWND.load(Ordering::Acquire);
-        if current == hwnd {
+        if current == hwnd && lookup_orig_wndproc(hwnd) != 0 {
             shm.wndproc_subclassed.store(1, Ordering::Release);
             return;
         }
-        if current != 0 {
+        if current != 0 && current != hwnd {
             safe_unsubclass_window(current);
             SUBCLASSED_HWND.store(0, Ordering::Release);
             VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
             shm.wndproc_subclassed.store(0, Ordering::Release);
         }
-        // SAFETY: `hook_wndproc` matches `WNDPROC` ABI; `hwnd` was validated by `IsWindow`.
-        let prev =
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_wndproc as *const () as isize) };
-        if prev != 0 && prev != (hook_wndproc as *const () as isize) {
-            ORIG_WNDPROC.store(prev, Ordering::Release);
+        // Prune any stale entries whose windows were destroyed without delivering WM_NCDESTROY.
+        {
+            let mut map = WNDPROC_MAP
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `IsWindow` safely validates arbitrary `HWND` values.
+            map.retain(|&(h, _)| unsafe { IsWindow(h) != 0 });
+        }
+        // If `hook_wndproc` is already in `hwnd`'s chain (e.g. an overlay sat on top of us when
+        // we previously retargeted away), reuse that chain entry without double-subclassing!
+        if lookup_orig_wndproc(hwnd) != 0 {
             SUBCLASSED_HWND.store(hwnd, Ordering::Release);
             shm.wndproc_subclassed.store(1, Ordering::Release);
             // SAFETY: Posting synthetic activation message to valid `hwnd`.
-            unsafe {
-                PostMessageW(hwnd, WM_VIRT_INPUT_ACTIVATE, 0, 0);
-            }
+            unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_ACTIVATE, 0, 0) };
+            return;
+        }
+
+        let our_proc = hook_wndproc as *const () as isize;
+        // SAFETY: `hwnd` was validated by `IsWindow`; read current proc BEFORE installing hook
+        // so `WNDPROC_MAP` is populated prior to any UI-thread entry into `hook_wndproc`.
+        let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        if cur_proc == 0 || cur_proc == our_proc {
+            return;
+        }
+        set_orig_wndproc(hwnd, cur_proc);
+        // SAFETY: `hook_wndproc` matches `WNDPROC` ABI; `hwnd` was validated by `IsWindow`.
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
+        if prev == 0 {
+            remove_orig_wndproc(hwnd);
+            return;
+        }
+        if prev != cur_proc && prev != our_proc {
+            set_orig_wndproc(hwnd, prev);
+        }
+        SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+        shm.wndproc_subclassed.store(1, Ordering::Release);
+        // SAFETY: Posting synthetic activation message to valid `hwnd`.
+        unsafe {
+            PostMessageW(hwnd, WM_VIRT_INPUT_ACTIVATE, 0, 0);
         }
     }
 
@@ -2241,7 +2359,9 @@ pub(crate) mod win_hook {
         // SAFETY: `evt_w` is NUL-terminated UTF-16.
         let mut h_evt = unsafe { OpenEventW(SYNCHRONIZE, 0, evt_w.as_ptr()) };
         let mut was_active = false;
+        let mut detach_handled = false;
         let mut last_synced_gen: u64 = 0;
+        let mut last_ext_scan_ms: u64 = 0;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             // SAFETY: `GetTickCount64` is always safe to call.
@@ -2268,6 +2388,7 @@ pub(crate) mod win_hook {
             if valid {
                 let hgen = shm.host_generation.load(Ordering::Acquire);
                 if hgen != last_synced_gen {
+                    detach_handled = false;
                     LATE_ACTIVATE_SENT.store(false, Ordering::Release);
                     clear_raw_buffer_queue();
                     VIRTUAL_CAPTURE_HWND.store(0, Ordering::Release);
@@ -2290,34 +2411,44 @@ pub(crate) mod win_hook {
             }
 
             if is_active && hwnd != 0 {
+                detach_handled = false;
                 ensure_wndproc_subclassed(shm, hwnd);
-                if crate::xinput_hook::win_xinput::scan_and_hook_loaded_xinput()
-                    && (mask & HOOK_MASK_XINPUT) == 0
-                {
-                    mask |= HOOK_MASK_XINPUT;
-                    shm.hooks_installed_mask.store(mask, Ordering::Release);
-                }
-                if crate::dinput_hook::win_dinput::scan_and_hook_loaded_dinput()
-                    && (mask & HOOK_MASK_DINPUT) == 0
-                {
-                    mask |= HOOK_MASK_DINPUT;
-                    shm.hooks_installed_mask.store(mask, Ordering::Release);
+                if now_ms.saturating_sub(last_ext_scan_ms) >= 300 {
+                    last_ext_scan_ms = now_ms;
+                    if crate::xinput_hook::win_xinput::scan_and_hook_loaded_xinput()
+                        && (mask & HOOK_MASK_XINPUT) == 0
+                    {
+                        mask |= HOOK_MASK_XINPUT;
+                        shm.hooks_installed_mask.store(mask, Ordering::Release);
+                    }
+                    if crate::dinput_hook::win_dinput::scan_and_hook_loaded_dinput()
+                        && (mask & HOOK_MASK_DINPUT) == 0
+                    {
+                        mask |= HOOK_MASK_DINPUT;
+                        shm.hooks_installed_mask.store(mask, Ordering::Release);
+                    }
                 }
                 // SAFETY: `IsWindow` validates arbitrary `HWND`; `PostMessageW` posts custom wake msg.
                 if shm.has_pending_events() && unsafe { IsWindow(hwnd) } != 0 {
                     unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_DISPATCH, 0, 0) };
                 }
                 was_active = true;
-            } else if was_active || detach_req {
-                shm.clear_all_keys();
+            } else if (was_active || detach_req) && !detach_handled {
+                detach_handled = true;
+                was_active = false;
                 shm.reset_all_gamepads_neutral();
                 crate::dinput_hook::win_dinput::reset_pending_state();
                 VIRTUAL_CAPTURE_HWND.store(0, Ordering::Release);
-                // SAFETY: Draining final `EVT_RELEASE_ALL` on UI thread if window still exists.
-                if shm.has_pending_events() && hwnd != 0 && unsafe { IsWindow(hwnd) } != 0 {
+                // SAFETY: `IsWindow` validates arbitrary `HWND`.
+                let hwnd_alive = hwnd != 0 && unsafe { IsWindow(hwnd) } != 0;
+                if hwnd_alive && shm.has_pending_events() {
+                    // Preserve `shm.key_states` so `EVT_RELEASE_ALL` on the UI thread emits
+                    // `WM_KEYUP`/`WM_*BUTTONUP`/RawInput up before clearing SHM keys.
+                    // SAFETY: `hwnd` was validated by `IsWindow`; posting wake msg.
                     unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_DISPATCH, 0, 0) };
+                } else {
+                    shm.clear_all_keys();
                 }
-                was_active = false;
             }
 
             let wait_ms = if is_active { 10 } else { 50 };
@@ -2379,9 +2510,17 @@ pub(crate) mod win_hook {
     ) -> BOOL {
         match fdw_reason {
             DLL_PROCESS_ATTACH => {
-                // SAFETY: `DisableThreadLibraryCalls` and spawning `worker_entry` are standard
-                // minimal operations permitted inside `DllMain(DLL_PROCESS_ATTACH)`.
+                let mut pinned: HMODULE = 0;
+                // SAFETY: Pinning this DLL via `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | PIN`
+                // prevents external `FreeLibrary` from unmapping live MinHook detours;
+                // `DisableThreadLibraryCalls` and spawning `worker_entry` are standard minimal
+                // operations permitted inside `DllMain(DLL_PROCESS_ATTACH)`.
                 unsafe {
+                    GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                        DllMain as *const () as *const u16,
+                        &mut pinned,
+                    );
                     DisableThreadLibraryCalls(h_inst);
                     let th = CreateThread(null(), 0, worker_entry, null_mut(), 0, null_mut());
                     if th != 0 {
@@ -2843,6 +2982,204 @@ pub(crate) mod win_hook {
             assert_eq!(unsafe { detour_clip_cursor(&clip) }, 1);
             assert_eq!(clamp_virtual_cursor_screen(shm, 0, 9999, -9999), (249, 60));
             assert_eq!(clamp_virtual_cursor_screen(shm, 0, 120, 180), (120, 180));
+        }
+
+        #[test]
+        fn raw_input_buffer_null_query_on_empty_queue_returns_at_least_one_rawinput() {
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where zeroed is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(0x5556, 0, 0);
+            shm.active.store(1, Ordering::Release);
+            let _guard = ScopedShmTestGuard::install(shm);
+            clear_raw_buffer_queue();
+
+            let mut needed: UINT = 0;
+            // SAFETY: Standard size-query call to `GetRawInputBuffer(NULL, ...)`.
+            let ret = unsafe {
+                detour_get_raw_input_buffer(
+                    null_mut(),
+                    &mut needed,
+                    size_of::<RAWINPUTHEADER>() as UINT,
+                )
+            };
+            assert_eq!(ret, 0);
+            assert!(
+                (needed as usize) >= size_of::<RAWINPUT>(),
+                "empty-queue GetRawInputBuffer(NULL) must report >= size_of::<RAWINPUT>()"
+            );
+        }
+
+        #[test]
+        fn lshift_does_not_bleed_into_rshift_and_release_does_not_false_latch() {
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where zeroed is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(0x5557, 0, 0);
+            shm.active.store(1, Ordering::Release);
+            let _guard = ScopedShmTestGuard::install(shm);
+
+            set_key_down_with_modifier_alias(shm, VK_LSHIFT, true);
+            // SAFETY: Calling detours directly under scoped test SHM.
+            unsafe {
+                assert_ne!(
+                    detour_get_async_key_state(VK_LSHIFT as i32) & (0x8000u16 as SHORT),
+                    0
+                );
+                assert_ne!(
+                    detour_get_async_key_state(VK_SHIFT as i32) & (0x8000u16 as SHORT),
+                    0
+                );
+                assert_eq!(
+                    detour_get_async_key_state(VK_RSHIFT as i32),
+                    0,
+                    "VK_LSHIFT must never light up VK_RSHIFT"
+                );
+            }
+
+            // Hold both LSHIFT and RSHIFT, drain latches, then release LSHIFT: must NOT re-latch VK_SHIFT
+            set_key_down_with_modifier_alias(shm, VK_RSHIFT, true);
+            // SAFETY: Draining latch bits under scoped test SHM.
+            unsafe {
+                let _ = detour_get_async_key_state(VK_SHIFT as i32);
+                let _ = detour_get_async_key_state(VK_LSHIFT as i32);
+                let _ = detour_get_async_key_state(VK_RSHIFT as i32);
+            }
+            set_key_down_with_modifier_alias(shm, VK_LSHIFT, false);
+            // SAFETY: Calling detour directly under scoped test SHM.
+            let shift_after_release = unsafe { detour_get_async_key_state(VK_SHIFT as i32) } as u16;
+            assert_eq!(
+                shift_after_release, 0x8000,
+                "releasing VK_LSHIFT while VK_RSHIFT held must keep VK_SHIFT down with zero false latch"
+            );
+        }
+
+        thread_local! {
+            static MOCK_WNDPROC_LOG: RefCell<Vec<(HWND, UINT, WPARAM, LPARAM)>> =
+                const { RefCell::new(Vec::new()) };
+        }
+
+        unsafe extern "system" fn mock_wndproc(
+            hwnd: HWND,
+            msg: UINT,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let _ = MOCK_WNDPROC_LOG.try_with(|log| {
+                log.borrow_mut().push((hwnd, msg, wparam, lparam));
+            });
+            0
+        }
+
+        #[test]
+        fn evt_release_all_retarget_hwnd_live_cursor_wheel_and_wndproc_table_isolation() {
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where zeroed is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(0x1111, 321, 654);
+            shm.active.store(1, Ordering::Release);
+            let _guard = ScopedShmTestGuard::install(shm);
+
+            // 1. Per-HWND WndProc table isolates H1 and H2 (overlay-safe)
+            set_orig_wndproc(0x1111, 0xAAA1);
+            set_orig_wndproc(0x2222, 0xBBB2);
+            assert_eq!(lookup_orig_wndproc(0x1111), 0xAAA1);
+            assert_eq!(lookup_orig_wndproc(0x2222), 0xBBB2);
+            assert_eq!(remove_orig_wndproc(0x1111), 0xAAA1);
+            assert_eq!(lookup_orig_wndproc(0x2222), 0xBBB2);
+            assert_eq!(remove_orig_wndproc(0x2222), 0xBBB2);
+
+            let orig = mock_wndproc as *const () as isize;
+
+            // 2. EVT_MOUSE_WHEEL with EVT_FLAG_USE_LIVE_CURSOR preserves live cursor coords
+            MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
+            LATE_ACTIVATE_SENT.store(true, Ordering::Release);
+            // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
+            let stop_wheel = unsafe {
+                dispatch_single_event_on_ui_thread(
+                    orig,
+                    0x1111,
+                    shm,
+                    VirtInputEvent::with_flags(
+                        EVT_MOUSE_WHEEL,
+                        EVT_FLAG_USE_LIVE_CURSOR,
+                        0,
+                        0,
+                        120,
+                    ),
+                )
+            };
+            assert!(!stop_wheel);
+            assert_eq!(
+                (
+                    shm.cursor_screen_x.load(Ordering::Acquire),
+                    shm.cursor_screen_y.load(Ordering::Acquire)
+                ),
+                (321, 654)
+            );
+            MOCK_WNDPROC_LOG.with(|l| {
+                let log = l.borrow();
+                assert!(log.iter().any(|&(h, m, _, lp)| h == 0x1111
+                    && m == WM_MOUSEWHEEL
+                    && lp == make_lparam(321, 654)));
+            });
+
+            // 3. EVT_RELEASE_ALL emits canonical WM_KEYUP + WM_*BUTTONUP + WM_INPUT before clearing SHM
+            set_key_down_with_modifier_alias(shm, VK_RSHIFT, true);
+            shm.set_key_down(0x41, true);
+            shm.set_key_down(VK_LBUTTON, true);
+            MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
+            // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
+            let stop_rel = unsafe {
+                dispatch_single_event_on_ui_thread(
+                    orig,
+                    0x1111,
+                    shm,
+                    VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0),
+                )
+            };
+            assert!(!stop_rel);
+            assert_eq!(shm.read_key_state(0x41), 0);
+            assert_eq!(shm.read_key_state(VK_RSHIFT as i32), 0);
+            assert_eq!(shm.read_key_state(VK_LBUTTON as i32), 0);
+            MOCK_WNDPROC_LOG.with(|l| {
+                let log = l.borrow();
+                assert!(log.iter().any(|&(_, m, _, _)| m == WM_LBUTTONUP));
+                assert!(log.iter().any(|&(_, m, wp, lp)| {
+                    m == WM_KEYUP && wp == VK_SHIFT && (((lp as u32) >> 16) & 0xFF) == 0x36
+                }));
+                assert!(log.iter().any(|&(_, m, wp, _)| m == WM_KEYUP && wp == 0x41));
+                assert!(log.iter().filter(|&&(_, m, _, _)| m == WM_INPUT).count() >= 3);
+            });
+
+            // 4. EVT_RETARGET_HWND clears focus/activate state and signals batch stop so queued
+            //    events for H2 are NOT dispatched on old H1
+            VIRTUAL_FOCUS_HWND.store(0x9999, Ordering::Release);
+            LATE_ACTIVATE_SENT.store(true, Ordering::Release);
+            assert!(shm.push_event(VirtInputEvent::new(EVT_RETARGET_HWND, 0x2222, 0, 0)));
+            assert!(shm.push_event(VirtInputEvent::new(EVT_ACTIVATE_WINDOW, 0, 0, 0)));
+
+            let mut drained = 0usize;
+            while let Some(evt) = shm.pop_event() {
+                // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
+                let stop = unsafe { dispatch_single_event_on_ui_thread(orig, 0x1111, shm, evt) };
+                drained += 1;
+                if stop {
+                    break;
+                }
+            }
+            assert_eq!(
+                drained, 1,
+                "dispatch loop must break right after EVT_RETARGET_HWND"
+            );
+            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), 0x2222);
+            assert_eq!(VIRTUAL_FOCUS_HWND.load(Ordering::Acquire), 0);
+            assert!(!LATE_ACTIVATE_SENT.load(Ordering::Acquire));
+            assert_eq!(
+                shm.pop_event(),
+                Some(VirtInputEvent::new(EVT_ACTIVATE_WINDOW, 0, 0, 0)),
+                "subsequent queued event must remain in ring for H2"
+            );
         }
     }
 }

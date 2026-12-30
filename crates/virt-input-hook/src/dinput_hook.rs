@@ -85,7 +85,16 @@ pub(crate) mod win_dinput {
     const VTBL_DIDEV_GET_DEVICE_STATE: usize = 9;
     const VTBL_DIDEV_GET_DEVICE_DATA: usize = 10;
     const VTBL_DIDEV_SET_COOP_LEVEL: usize = 13;
+    const VTBL_DIDEV_GET_DEVICE_INFO: usize = 15;
     const VTBL_DIDEV_POLL: usize = 25;
+
+    // `DIDEVICEINSTANCE{A,W}` fixed sizes (identical on x86 and x64; `dwDevType` at byte offset 36).
+    const DIDEVICEINSTANCEA_SIZE: DWORD = 580;
+    const DIDEVICEINSTANCEW_SIZE: DWORD = 1100;
+    const DI8DEVTYPE_MOUSE: DWORD = 0x12;
+    const DI8DEVTYPE_KEYBOARD: DWORD = 0x13;
+    const DI8DEVTYPE_JOYSTICK_MIN: DWORD = 0x14;
+    const DI8DEVTYPE_JOYSTICK_MAX: DWORD = 0x18;
 
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +290,7 @@ pub(crate) mod win_dinput {
     type FnGetDeviceData =
         unsafe extern "system" fn(*mut c_void, DWORD, *mut c_void, *mut DWORD, DWORD) -> HRESULT;
     type FnSetCooperativeLevel = unsafe extern "system" fn(*mut c_void, HWND, DWORD) -> HRESULT;
+    type FnGetDeviceInfo = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
     type FnPoll = unsafe extern "system" fn(*mut c_void) -> HRESULT;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,7 +309,7 @@ pub(crate) mod win_dinput {
     }
 
     struct DInputRuntimeState {
-        devices: Vec<(usize, DeviceKind)>,
+        devices: Vec<(usize, Option<DeviceKind>)>,
         kb_events: VecDeque<BufferedEntry>,
         mouse_events: VecDeque<BufferedEntry>,
     }
@@ -376,29 +386,87 @@ pub(crate) mod win_dinput {
         unsafe { GetTickCount() }
     }
 
+    fn cache_device_locked(st: &mut DInputRuntimeState, addr: usize, kind: Option<DeviceKind>) {
+        if let Some(existing) = st.devices.iter_mut().find(|(a, _)| *a == addr) {
+            existing.1 = kind;
+            return;
+        }
+        if st.devices.len() >= MAX_TRACKED_DEVICES {
+            st.devices.remove(0);
+        }
+        st.devices.push((addr, kind));
+    }
+
     fn register_device(ptr: *mut c_void, kind: DeviceKind) {
         if ptr.is_null() {
             return;
         }
-        let addr = ptr as usize;
         if let Ok(mut st) = runtime().lock() {
-            if let Some(existing) = st.devices.iter_mut().find(|(a, _)| *a == addr) {
-                existing.1 = kind;
-                return;
-            }
-            if st.devices.len() >= MAX_TRACKED_DEVICES {
-                st.devices.remove(0);
-            }
-            st.devices.push((addr, kind));
+            cache_device_locked(&mut st, ptr as usize, Some(kind));
         }
     }
 
-    fn lookup_device(ptr: *mut c_void) -> Option<DeviceKind> {
-        let addr = ptr as usize;
-        runtime()
-            .lock()
-            .ok()
-            .and_then(|st| st.devices.iter().find(|(a, _)| *a == addr).map(|(_, k)| *k))
+    fn classify_dev_type(dw_dev_type: DWORD) -> Option<DeviceKind> {
+        match dw_dev_type & 0xFF {
+            DI8DEVTYPE_KEYBOARD => Some(DeviceKind::Keyboard),
+            DI8DEVTYPE_MOUSE => Some(DeviceKind::Mouse),
+            DI8DEVTYPE_JOYSTICK_MIN..=DI8DEVTYPE_JOYSTICK_MAX => Some(DeviceKind::Gamepad),
+            _ => None,
+        }
+    }
+
+    /// Queries `IDirectInputDevice8::GetDeviceInfo` (vtable slot 15) on an unseen COM device
+    /// created before DLL attachment. Returns `Some(kind_opt)` if `GetDeviceInfo` succeeded.
+    fn classify_device_via_com(this: *mut c_void) -> Option<Option<DeviceKind>> {
+        if this.is_null() {
+            return None;
+        }
+        // SAFETY: `this` is a live `IDirectInputDevice8{A,W}` COM interface passed into a hooked
+        // device method; vtable slot 15 is `GetDeviceInfo`.
+        let fn_gdi = unsafe { vtable_entry(this, VTBL_DIDEV_GET_DEVICE_INFO) };
+        if fn_gdi.is_null() {
+            return None;
+        }
+        // SAFETY: `fn_gdi` matches `IDirectInputDevice8::GetDeviceInfo`'s ABI.
+        let f_gdi: FnGetDeviceInfo = unsafe { core::mem::transmute(fn_gdi) };
+        // 4-byte aligned buffer covering `DIDEVICEINSTANCEW` (1100 B) and `DIDEVICEINSTANCEA`
+        // (580 B); `dwSize` is at u32 index 0 and `dwDevType` at u32 index 9 (byte offset 36).
+        let mut buf = [0u32; (DIDEVICEINSTANCEW_SIZE as usize) / 4];
+        for sz in [DIDEVICEINSTANCEW_SIZE, DIDEVICEINSTANCEA_SIZE] {
+            buf[0] = sz;
+            // SAFETY: `buf` is 4-byte aligned with `sz` writable bytes (`<= 1100`) and `dwSize`
+            // set to `sz` per `DIDEVICEINSTANCE{W,A}` contract.
+            let hr = unsafe { f_gdi(this, buf.as_mut_ptr() as *mut c_void) };
+            if hr >= 0 {
+                return Some(classify_dev_type(buf[9]));
+            }
+        }
+        None
+    }
+
+    fn lookup_or_classify_device(this: *mut c_void) -> Option<DeviceKind> {
+        if this.is_null() {
+            return None;
+        }
+        let addr = this as usize;
+        if let Ok(st) = runtime().lock()
+            && let Some((_, cached)) = st.devices.iter().find(|(a, _)| *a == addr)
+        {
+            return *cached;
+        }
+        let classified = classify_device_via_com(this).flatten();
+        if let Ok(mut st) = runtime().lock() {
+            cache_device_locked(&mut st, addr, classified);
+        }
+        classified
+    }
+
+    fn is_virtualized_device(shm: &SharedVirtInputState, this: *mut c_void) -> bool {
+        match lookup_or_classify_device(this) {
+            Some(DeviceKind::Keyboard | DeviceKind::Mouse) => true,
+            Some(DeviceKind::Gamepad) => shm.is_gamepad_connected(0),
+            None => false,
+        }
     }
 
     /// Maps a Win32 Virtual-Key code (`0..256`) to its DirectInput `DIK_*` scan code (`1..=255`).
@@ -532,6 +600,9 @@ pub(crate) mod win_dinput {
 
     /// Records a virtual key edge for `IDirectInputDevice8::GetDeviceData` (Keyboard).
     pub(crate) fn record_key_event(vk: u32, scan: i32, ext: bool, down: bool) {
+        if !DINPUT_HOOKED.load(Ordering::Relaxed) {
+            return;
+        }
         let dik = dik_from_event(vk, scan, ext);
         if dik == 0 {
             return;
@@ -551,6 +622,9 @@ pub(crate) mod win_dinput {
 
     /// Records relative mouse / wheel delta for `GetDeviceState` (consumed) and `GetDeviceData`.
     pub(crate) fn record_mouse_delta(dx: i32, dy: i32, dz: i32) {
+        if !DINPUT_HOOKED.load(Ordering::Relaxed) {
+            return;
+        }
         if dx != 0 {
             PENDING_MOUSE_DX.fetch_add(dx, Ordering::AcqRel);
         }
@@ -580,6 +654,9 @@ pub(crate) mod win_dinput {
 
     /// Records a virtual mouse button edge for `IDirectInputDevice8::GetDeviceData` (Mouse).
     pub(crate) fn record_mouse_button(btn: i32, down: bool) {
+        if !DINPUT_HOOKED.load(Ordering::Relaxed) {
+            return;
+        }
         let ofs = match btn {
             BTN_LEFT => DIMOFS_BUTTON0,
             BTN_RIGHT => DIMOFS_BUTTON1,
@@ -603,6 +680,9 @@ pub(crate) mod win_dinput {
 
     /// Clears pending DirectInput relative deltas and buffered events on `release_all`/deactivate.
     pub(crate) fn reset_pending_state() {
+        if !DINPUT_HOOKED.load(Ordering::Relaxed) {
+            return;
+        }
         PENDING_MOUSE_DX.store(0, Ordering::Release);
         PENDING_MOUSE_DY.store(0, Ordering::Release);
         PENDING_MOUSE_DZ.store(0, Ordering::Release);
@@ -727,15 +807,20 @@ pub(crate) mod win_dinput {
     }
 
     fn resolve_kind_for_state(this: *mut c_void, cb_data: DWORD) -> Option<DeviceKind> {
-        if let Some(kind) = lookup_device(this) {
+        if let Some(kind) = lookup_or_classify_device(this) {
             return Some(kind);
         }
-        // Fallback for devices created before DLL attachment: infer by standard DirectInput buffer sizes.
-        match cb_data as usize {
-            256 => Some(DeviceKind::Keyboard),
-            16 | 20 => Some(DeviceKind::Mouse),
-            80 | 272 => Some(DeviceKind::Gamepad),
-            _ => None,
+        // Only fall back to buffer-size inference if `this` is null (tests); real COM devices
+        // already classified via `GetDeviceInfo` (slot 15) above must not be mis-spoofed.
+        if this.is_null() {
+            match cb_data as usize {
+                256 => Some(DeviceKind::Keyboard),
+                16 | 20 => Some(DeviceKind::Mouse),
+                80 | 272 => Some(DeviceKind::Gamepad),
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -779,7 +864,9 @@ pub(crate) mod win_dinput {
     }
 
     fn handle_acquire(slot: usize, this: *mut c_void) -> HRESULT {
-        if active_shm_for_ext().is_some() {
+        if let Some(shm) = active_shm_for_ext()
+            && is_virtualized_device(&shm, this)
+        {
             return DI_OK;
         }
         let orig = ORIG_ACQUIRE[slot].load(Ordering::Acquire);
@@ -793,7 +880,9 @@ pub(crate) mod win_dinput {
     }
 
     fn handle_poll(slot: usize, this: *mut c_void) -> HRESULT {
-        if active_shm_for_ext().is_some() {
+        if let Some(shm) = active_shm_for_ext()
+            && is_virtualized_device(&shm, this)
+        {
             return DI_OK;
         }
         let orig = ORIG_POLL[slot].load(Ordering::Acquire);
@@ -929,70 +1018,85 @@ pub(crate) mod win_dinput {
         pdw_in_out: *mut DWORD,
         dw_flags: DWORD,
     ) -> HRESULT {
-        if active_shm_for_ext().is_some()
-            && let Some(kind) = lookup_device(this)
-            && matches!(kind, DeviceKind::Keyboard | DeviceKind::Mouse)
-        {
-            if pdw_in_out.is_null() {
-                return E_POINTER;
-            }
-            let stride = cb_object_data as usize;
-            if stride < 16 {
-                return DIERR_INVALIDPARAM;
-            }
-            // SAFETY: `pdw_in_out` was null-checked and is valid per Win32 contract.
-            let requested = unsafe { *pdw_in_out };
-            let peek = (dw_flags & DIGDD_PEEK) != 0;
-
-            let Ok(mut st) = runtime().lock() else {
-                // SAFETY: Writing zero count into caller-owned `pdw_in_out`.
-                unsafe { *pdw_in_out = 0 };
-                return DI_OK;
-            };
-            let queue = match kind {
-                DeviceKind::Keyboard => &mut st.kb_events,
-                DeviceKind::Mouse => &mut st.mouse_events,
-                DeviceKind::Gamepad => unreachable!(),
-            };
-
-            // DirectInput flush idiom: rgdod == NULL && *pdwInOut == INFINITE
-            if rgdod.is_null() {
-                let avail = queue.len() as DWORD;
-                let count = if requested == INFINITE {
-                    avail
-                } else {
-                    avail.min(requested)
+        if active_shm_for_ext().is_some() && !this.is_null() {
+            let addr = this as usize;
+            let mut classified_now: Option<Option<DeviceKind>> = None;
+            // Steady state acquires `runtime()` ONCE for both device lookup and queue drain.
+            loop {
+                let Ok(mut st) = runtime().lock() else {
+                    if !pdw_in_out.is_null() {
+                        // SAFETY: Writing zero count into caller-owned `pdw_in_out`.
+                        unsafe { *pdw_in_out = 0 };
+                    }
+                    return DI_OK;
                 };
-                if !peek {
-                    for _ in 0..count {
-                        queue.pop_front();
+                let kind = if let Some((_, cached)) = st.devices.iter().find(|(a, _)| *a == addr) {
+                    *cached
+                } else if let Some(found) = classified_now {
+                    cache_device_locked(&mut st, addr, found);
+                    found
+                } else {
+                    drop(st);
+                    classified_now = Some(classify_device_via_com(this).flatten());
+                    continue;
+                };
+
+                let queue = match kind {
+                    Some(DeviceKind::Keyboard) => &mut st.kb_events,
+                    Some(DeviceKind::Mouse) => &mut st.mouse_events,
+                    _ => break,
+                };
+
+                if pdw_in_out.is_null() {
+                    return E_POINTER;
+                }
+                let stride = cb_object_data as usize;
+                if stride < 16 {
+                    return DIERR_INVALIDPARAM;
+                }
+                // SAFETY: `pdw_in_out` was null-checked and is valid per Win32 contract.
+                let requested = unsafe { *pdw_in_out };
+                let peek = (dw_flags & DIGDD_PEEK) != 0;
+
+                // DirectInput flush idiom: rgdod == NULL && *pdwInOut == INFINITE
+                if rgdod.is_null() {
+                    let avail = queue.len() as DWORD;
+                    let count = if requested == INFINITE {
+                        avail
+                    } else {
+                        avail.min(requested)
+                    };
+                    if !peek {
+                        for _ in 0..count {
+                            queue.pop_front();
+                        }
+                    }
+                    // SAFETY: `pdw_in_out` is valid and writable.
+                    unsafe { *pdw_in_out = count };
+                    return DI_OK;
+                }
+
+                let count = (queue.len() as DWORD).min(requested) as usize;
+                for i in 0..count {
+                    let entry = if peek {
+                        queue[i]
+                    } else {
+                        queue.pop_front().expect("checked queue length")
+                    };
+                    // SAFETY: `rgdod` holds at least `requested` entries of `stride` bytes (`stride >= 16`).
+                    unsafe {
+                        let dst = (rgdod as *mut u8).add(i * stride);
+                        core::ptr::write_bytes(dst, 0, stride);
+                        core::ptr::write_unaligned(dst.add(0) as *mut DWORD, entry.ofs);
+                        core::ptr::write_unaligned(dst.add(4) as *mut DWORD, entry.data);
+                        core::ptr::write_unaligned(dst.add(8) as *mut DWORD, entry.timestamp);
+                        core::ptr::write_unaligned(dst.add(12) as *mut DWORD, entry.seq);
                     }
                 }
                 // SAFETY: `pdw_in_out` is valid and writable.
-                unsafe { *pdw_in_out = count };
+                unsafe { *pdw_in_out = count as DWORD };
                 return DI_OK;
             }
-
-            let count = (queue.len() as DWORD).min(requested) as usize;
-            for i in 0..count {
-                let entry = if peek {
-                    queue[i]
-                } else {
-                    queue.pop_front().expect("checked queue length")
-                };
-                // SAFETY: `rgdod` holds at least `requested` entries of `stride` bytes (`stride >= 16`).
-                unsafe {
-                    let dst = (rgdod as *mut u8).add(i * stride);
-                    core::ptr::write_bytes(dst, 0, stride);
-                    core::ptr::write_unaligned(dst.add(0) as *mut DWORD, entry.ofs);
-                    core::ptr::write_unaligned(dst.add(4) as *mut DWORD, entry.data);
-                    core::ptr::write_unaligned(dst.add(8) as *mut DWORD, entry.timestamp);
-                    core::ptr::write_unaligned(dst.add(12) as *mut DWORD, entry.seq);
-                }
-            }
-            // SAFETY: `pdw_in_out` is valid and writable.
-            unsafe { *pdw_in_out = count as DWORD };
-            return DI_OK;
         }
         let orig = ORIG_GET_DEVICE_DATA[slot].load(Ordering::Acquire);
         if !orig.is_null() {
@@ -1342,7 +1446,44 @@ pub(crate) mod win_dinput {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use core::mem::size_of;
+        use crate::win_hook::test_helpers::ScopedTestShm;
+        use core::mem::{MaybeUninit, size_of};
+
+        struct ScopedDInputHooked(bool);
+        impl ScopedDInputHooked {
+            fn enable() -> Self {
+                let prev = DINPUT_HOOKED.swap(true, Ordering::AcqRel);
+                Self(prev)
+            }
+        }
+        impl Drop for ScopedDInputHooked {
+            fn drop(&mut self) {
+                DINPUT_HOOKED.store(self.0, Ordering::Release);
+            }
+        }
+
+        #[repr(C)]
+        struct FakeComDevice {
+            vtbl: *const [*mut c_void; 16],
+            dev_type: DWORD,
+            gdi_calls: AtomicU32,
+        }
+
+        unsafe extern "system" fn fake_get_device_info(
+            this: *mut c_void,
+            pdidi: *mut c_void,
+        ) -> HRESULT {
+            // SAFETY: `this` is a `FakeComDevice` created by our unit test.
+            let dev = unsafe { &*(this as *const FakeComDevice) };
+            dev.gdi_calls.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Caller passes a 4-byte-aligned `DIDEVICEINSTANCEW` buffer with `dwSize` at [0].
+            let words = unsafe { core::slice::from_raw_parts_mut(pdidi as *mut u32, 10) };
+            if words[0] != DIDEVICEINSTANCEW_SIZE {
+                return DIERR_INVALIDPARAM;
+            }
+            words[9] = dev.dev_type;
+            DI_OK
+        }
 
         #[test]
         fn dinput_struct_sizes_and_vk_to_dik_and_gamepad_mapping() {
@@ -1363,30 +1504,38 @@ pub(crate) mod win_dinput {
             assert_eq!(vk_to_dik(0x26), 0xC8); // UP -> DIK_UP
 
             // Verify keyboard fill distinguishes RSHIFT without lighting LSHIFT
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
             // SAFETY: `SharedVirtInputState` consists solely of `#[repr(C)]` atomics and integers.
-            let shm: Box<SharedVirtInputState> =
-                Box::new(unsafe { core::mem::MaybeUninit::zeroed().assume_init() });
+            let shm = unsafe { mem.assume_init_mut() };
             shm.init_fresh(1, 0, 1);
+            let _shm_guard = ScopedTestShm::install(shm);
             shm.set_key_down(VK_SHIFT as usize, true);
             shm.set_key_down(VK_RSHIFT as usize, true);
             shm.set_key_down(0x41, true); // 'A'
             let mut kb = [0u8; 256];
-            fill_keyboard_state(&shm, &mut kb);
+            fill_keyboard_state(shm, &mut kb);
             assert_eq!(kb[0x1E], 0x80); // DIK_A
             assert_eq!(kb[0x36], 0x80); // DIK_RSHIFT
             assert_eq!(kb[0x2A], 0x00); // DIK_LSHIFT must stay 0
 
-            // Verify mouse delta accumulation & consume-on-read
+            // Verify record_* is a fast no-op when DINPUT_HOOKED == false
+            DINPUT_HOOKED.store(false, Ordering::Release);
+            PENDING_MOUSE_DX.store(0, Ordering::Release);
+            record_mouse_delta(99, 99, 120);
+            assert_eq!(PENDING_MOUSE_DX.load(Ordering::Acquire), 0);
+
+            // Verify mouse delta accumulation & consume-on-read when hooked
+            let _hooked = ScopedDInputHooked::enable();
             reset_pending_state();
             shm.set_key_down(VK_LBUTTON as usize, true);
             shm.set_key_down(VK_XBUTTON2 as usize, true);
             record_mouse_delta(15, -9, 120);
             record_mouse_delta(5, 4, 0);
-            let ms = build_mouse_state2(&shm);
+            let ms = build_mouse_state2(shm);
             assert_eq!((ms.l_x, ms.l_y, ms.l_z), (20, -5, 120));
             assert_eq!(ms.rgb_buttons[0], 0x80);
             assert_eq!(ms.rgb_buttons[4], 0x80);
-            let ms_after = build_mouse_state2(&shm);
+            let ms_after = build_mouse_state2(shm);
             assert_eq!((ms_after.l_x, ms_after.l_y, ms_after.l_z), (0, 0, 0));
 
             // Verify gamepad -> DIJOYSTATE mapping
@@ -1405,6 +1554,99 @@ pub(crate) mod win_dinput {
             assert_eq!(js.l_y, 0); // Up
             assert_eq!(js.l_rx, 0);
             assert_eq!(js.l_ry, 65_535); // Down
+        }
+
+        #[test]
+        fn get_device_data_classifies_preexisting_device_once_and_drains_single_lock() {
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where all-zero is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(0x8888, 0, 0);
+            shm.active.store(1, Ordering::Release);
+            let _shm_guard = ScopedTestShm::install(shm);
+            let _hooked = ScopedDInputHooked::enable();
+            reset_pending_state();
+
+            let mut vtbl = [null_mut(); 16];
+            vtbl[VTBL_DIDEV_GET_DEVICE_INFO] = fake_get_device_info as *const () as *mut c_void;
+
+            let mut kb_dev = FakeComDevice {
+                vtbl: &vtbl,
+                dev_type: DI8DEVTYPE_KEYBOARD,
+                gdi_calls: AtomicU32::new(0),
+            };
+            let mut other_dev = FakeComDevice {
+                vtbl: &vtbl,
+                dev_type: 0x11, // DI8DEVTYPE_DEVICE (non-virtualized)
+                gdi_calls: AtomicU32::new(0),
+            };
+            let kb_ptr = (&mut kb_dev as *mut FakeComDevice) as *mut c_void;
+            let other_ptr = (&mut other_dev as *mut FakeComDevice) as *mut c_void;
+
+            // Record two keyboard events ('W' down, 'W' up)
+            record_key_event(0x57, 0x11, false, true);
+            record_key_event(0x57, 0x11, false, false);
+
+            // First GetDeviceData on an UNREGISTERED pre-existing keyboard classifies via slot 15
+            let mut out = [DIDEVICEOBJECTDATA::default(); 4];
+            let mut count: DWORD = 4;
+            let hr_peek = handle_get_device_data(
+                0,
+                kb_ptr,
+                size_of::<DIDEVICEOBJECTDATA>() as DWORD,
+                out.as_mut_ptr() as *mut c_void,
+                &mut count,
+                DIGDD_PEEK,
+            );
+            assert_eq!(hr_peek, DI_OK);
+            assert_eq!(count, 2);
+            assert_eq!((out[0].dw_ofs, out[0].dw_data), (0x11, 0x80));
+            assert_eq!((out[1].dw_ofs, out[1].dw_data), (0x11, 0x00));
+            assert_eq!(kb_dev.gdi_calls.load(Ordering::Relaxed), 1);
+
+            // Second call uses cached classification (0 extra GetDeviceInfo calls) and drains queue
+            count = 4;
+            let hr_drain = handle_get_device_data(
+                0,
+                kb_ptr,
+                size_of::<DIDEVICEOBJECTDATA>() as DWORD,
+                out.as_mut_ptr() as *mut c_void,
+                &mut count,
+                0,
+            );
+            assert_eq!(hr_drain, DI_OK);
+            assert_eq!(count, 2);
+            assert_eq!(kb_dev.gdi_calls.load(Ordering::Relaxed), 1);
+
+            // Queue is now empty
+            count = 4;
+            let hr_empty = handle_get_device_data(
+                0,
+                kb_ptr,
+                size_of::<DIDEVICEOBJECTDATA>() as DWORD,
+                out.as_mut_ptr() as *mut c_void,
+                &mut count,
+                0,
+            );
+            assert_eq!(hr_empty, DI_OK);
+            assert_eq!(count, 0);
+
+            // Virtualized keyboard returns true; non-virtualized 0x11 device returns false (passes through)
+            assert!(is_virtualized_device(shm, kb_ptr));
+            assert!(!is_virtualized_device(shm, other_ptr));
+            assert_eq!(other_dev.gdi_calls.load(Ordering::Relaxed), 1);
+            // Non-virtualized GetDeviceData falls through (no orig -> DIERR_INVALIDPARAM)
+            count = 4;
+            let hr_other = handle_get_device_data(
+                0,
+                other_ptr,
+                size_of::<DIDEVICEOBJECTDATA>() as DWORD,
+                out.as_mut_ptr() as *mut c_void,
+                &mut count,
+                0,
+            );
+            assert_eq!(hr_other, DIERR_INVALIDPARAM);
+            assert_eq!(other_dev.gdi_calls.load(Ordering::Relaxed), 1);
         }
     }
 }

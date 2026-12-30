@@ -76,8 +76,57 @@ pub(crate) mod win_xinput {
     type FnXInputSetState = unsafe extern "system" fn(DWORD, *const XINPUT_VIBRATION) -> DWORD;
 
     const MODULE_COUNT: usize = 3;
-    const MODULE_NAMES: [&str; MODULE_COUNT] =
-        ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"];
+    const XINPUT_1_4_W: &[u16] = &[
+        b'x' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b't' as u16,
+        b'1' as u16,
+        b'_' as u16,
+        b'4' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const XINPUT_1_3_W: &[u16] = &[
+        b'x' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b't' as u16,
+        b'1' as u16,
+        b'_' as u16,
+        b'3' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const XINPUT_9_1_0_W: &[u16] = &[
+        b'x' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b't' as u16,
+        b'9' as u16,
+        b'_' as u16,
+        b'1' as u16,
+        b'_' as u16,
+        b'0' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    const MODULE_NAMES_W: [&[u16]; MODULE_COUNT] = [XINPUT_1_4_W, XINPUT_1_3_W, XINPUT_9_1_0_W];
 
     static HOOKED_MODULES_MASK: AtomicU8 = AtomicU8::new(0);
 
@@ -287,13 +336,18 @@ pub(crate) mod win_xinput {
             return false;
         }
         // SAFETY: `target` is an export retrieved from `GetProcAddress` on a loaded XInput module
-        // and `detour` has the exact `extern "system"` ABI of that XInput export.
-        if let Ok(orig) = unsafe { MinHook::create_hook(target, detour) } {
-            orig_slot.store(orig, Ordering::Release);
-            true
-        } else {
-            false
+        // and `detour` has the exact `extern "system"` ABI of that XInput export. Trampoline is
+        // stored with `Release` BEFORE enabling this specific target hook.
+        unsafe {
+            if let Ok(orig) = MinHook::create_hook(target, detour) {
+                orig_slot.store(orig, Ordering::Release);
+                if MinHook::enable_hook(target).is_ok() {
+                    return true;
+                }
+                orig_slot.store(null_mut(), Ordering::Release);
+            }
         }
+        false
     }
 
     /// Scans for already-loaded XInput DLLs (`xinput1_4`, `xinput1_3`, `xinput9_1_0`) without
@@ -305,14 +359,12 @@ pub(crate) mod win_xinput {
         if cur_mask == 0b111 {
             return true;
         }
-        let mut installed_any_new = false;
-        for (slot, name) in MODULE_NAMES.iter().enumerate() {
+        for (slot, wide) in MODULE_NAMES_W.iter().enumerate() {
             let bit = 1u8 << slot;
             if (cur_mask & bit) != 0 {
                 continue;
             }
-            let wide: Vec<u16> = name.encode_utf16().chain(core::iter::once(0)).collect();
-            // SAFETY: `wide` is NUL-terminated UTF-16; `GetModuleHandleW` never loads new DLLs.
+            // SAFETY: `wide` is a static NUL-terminated UTF-16 slice; `GetModuleHandleW` never loads new DLLs.
             let h_mod = unsafe { GetModuleHandleW(wide.as_ptr()) };
             if h_mod == 0 {
                 continue;
@@ -340,12 +392,7 @@ pub(crate) mod win_xinput {
             if hooked_here {
                 cur_mask |= bit;
                 HOOKED_MODULES_MASK.fetch_or(bit, Ordering::AcqRel);
-                installed_any_new = true;
             }
-        }
-        if installed_any_new {
-            // SAFETY: All newly stored trampolines were published with `Release` before enabling.
-            let _ = unsafe { MinHook::enable_all_hooks() };
         }
         cur_mask != 0
     }

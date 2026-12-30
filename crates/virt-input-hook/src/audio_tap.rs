@@ -23,15 +23,6 @@ pub struct AudioFormatInfo {
 }
 
 impl AudioFormatInfo {
-    pub const fn default_48k_f32_stereo() -> Self {
-        Self {
-            sample_rate: 48_000,
-            channels: 2,
-            bits_per_sample: 32,
-            is_float: true,
-        }
-    }
-
     #[inline]
     pub const fn block_align(self) -> usize {
         (self.channels as usize) * ((self.bits_per_sample as usize) / 8)
@@ -54,7 +45,6 @@ pub struct LockFreeAudioTapRing {
     read_idx: AtomicU64,
     writer_busy: AtomicBool,
     sample_rate: AtomicU32,
-    source_channels: AtomicU32,
 }
 
 impl LockFreeAudioTapRing {
@@ -67,7 +57,6 @@ impl LockFreeAudioTapRing {
             read_idx: AtomicU64::new(0),
             writer_busy: AtomicBool::new(false),
             sample_rate: AtomicU32::new(48_000),
-            source_channels: AtomicU32::new(2),
         }
     }
 
@@ -104,10 +93,6 @@ impl LockFreeAudioTapRing {
         }
     }
 
-    pub fn source_channels(&self) -> u32 {
-        self.source_channels.load(Ordering::Acquire).clamp(1, 16)
-    }
-
     #[inline]
     fn try_enter_writer(&self) -> bool {
         for _ in 0..64 {
@@ -139,8 +124,6 @@ impl LockFreeAudioTapRing {
             return 0;
         }
         self.sample_rate.store(fmt.sample_rate, Ordering::Release);
-        self.source_channels
-            .store(u32::from(fmt.channels), Ordering::Release);
 
         let mut w = self.write_idx.load(Ordering::Relaxed);
         let r = self.read_idx.load(Ordering::Acquire);
@@ -308,12 +291,6 @@ pub fn decode_frame_to_stereo_i16(frame: &[u8], ch: usize, fmt: AudioFormatInfo)
     (f32_to_i16(l), f32_to_i16(r))
 }
 
-/// Zero-fills a WASAPI render buffer slice in place to guarantee physical host speaker silence.
-#[inline]
-pub fn zero_render_buffer(buf: &mut [u8]) {
-    buf.fill(0);
-}
-
 /// Builds a `KAUD` v1 UDP datagram into a reusable byte buffer.
 pub fn encode_kaud_v1_into(
     out: &mut Vec<u8>,
@@ -354,6 +331,7 @@ pub mod win_wasapi {
     use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use minhook::MinHook;
     use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::sync::Mutex;
     use std::time::Duration;
     use virt_input_protocol::audio::{
         AudioTapSharedState, KAUD_DEFAULT_PORT, audio_shm_name_with_prefix,
@@ -460,6 +438,7 @@ pub mod win_wasapi {
         ) -> *mut c_void;
         fn UnmapViewOfFile(lp_base_address: *const c_void) -> BOOL;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn GetTickCount64() -> u64;
         fn Sleep(dw_milliseconds: DWORD);
     }
 
@@ -512,6 +491,7 @@ pub mod win_wasapi {
     const SLOT_RENDER_RELEASE_BUFFER: usize = 4;
 
     pub(crate) const MAX_TRACKED_CLIENTS: usize = 32;
+    pub(crate) const PRIMARY_STREAM_SWITCH_MS: u64 = 300;
 
     struct ClientFormatSlot {
         ptr: AtomicUsize,
@@ -535,51 +515,222 @@ pub mod win_wasapi {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub(crate) struct RenderSlot {
-        pub(crate) client_ptr: AtomicUsize,
-        pub(crate) last_buf_ptr: AtomicUsize,
-        pub(crate) last_buf_frames: AtomicU32,
-        pub(crate) last_used_seq: AtomicU64,
-        pub(crate) sample_rate: AtomicU32,
-        pub(crate) channels: AtomicU32,
-        pub(crate) bits_per_sample: AtomicU32,
-        pub(crate) is_float: AtomicU32,
+        pub(crate) client_ptr: usize,
+        pub(crate) last_buf_ptr: usize,
+        pub(crate) last_buf_frames: u32,
+        pub(crate) last_used_seq: u64,
+        pub(crate) format: AudioFormatInfo,
     }
 
     impl RenderSlot {
-        const fn empty() -> Self {
+        pub(crate) const fn empty() -> Self {
             Self {
-                client_ptr: AtomicUsize::new(0),
-                last_buf_ptr: AtomicUsize::new(0),
-                last_buf_frames: AtomicU32::new(0),
-                last_used_seq: AtomicU64::new(0),
-                sample_rate: AtomicU32::new(48_000),
-                channels: AtomicU32::new(2),
-                bits_per_sample: AtomicU32::new(32),
-                is_float: AtomicU32::new(1),
+                client_ptr: 0,
+                last_buf_ptr: 0,
+                last_buf_frames: 0,
+                last_used_seq: 0,
+                format: AudioFormatInfo {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    bits_per_sample: 32,
+                    is_float: true,
+                },
+            }
+        }
+    }
+
+    pub(crate) struct PrimaryStreamGate {
+        primary_client: usize,
+        last_active_ms: u64,
+    }
+
+    impl PrimaryStreamGate {
+        pub(crate) const fn new() -> Self {
+            Self {
+                primary_client: 0,
+                last_active_ms: 0,
             }
         }
 
-        fn store_format(&self, fmt: AudioFormatInfo) {
-            self.sample_rate.store(fmt.sample_rate, Ordering::Release);
-            self.channels
-                .store(u32::from(fmt.channels), Ordering::Release);
-            self.bits_per_sample
-                .store(u32::from(fmt.bits_per_sample), Ordering::Release);
-            self.is_float
-                .store(u32::from(fmt.is_float), Ordering::Release);
+        pub(crate) fn reset(&mut self) {
+            self.primary_client = 0;
+            self.last_active_ms = 0;
+        }
+
+        /// Binds to the first non-silent render client and only switches to another non-silent
+        /// client after the primary has been silent/inactive for more than `PRIMARY_STREAM_SWITCH_MS`.
+        pub(crate) fn should_capture(
+            &mut self,
+            client: usize,
+            is_silent: bool,
+            now_ms: u64,
+        ) -> bool {
+            if client == 0 {
+                return false;
+            }
+            if self.primary_client == client {
+                if !is_silent {
+                    self.last_active_ms = now_ms;
+                }
+                return true;
+            }
+            if is_silent {
+                return false;
+            }
+            if self.primary_client == 0
+                || now_ms.saturating_sub(self.last_active_ms) > PRIMARY_STREAM_SWITCH_MS
+            {
+                self.primary_client = client;
+                self.last_active_ms = now_ms;
+                return true;
+            }
+            false
+        }
+    }
+
+    pub(crate) struct RenderState {
+        pub(crate) slots: [RenderSlot; MAX_TRACKED_CLIENTS],
+        pub(crate) seq: u64,
+        pub(crate) primary: PrimaryStreamGate,
+    }
+
+    impl RenderState {
+        pub(crate) const fn new() -> Self {
+            Self {
+                slots: [RenderSlot::empty(); MAX_TRACKED_CLIENTS],
+                seq: 1,
+                primary: PrimaryStreamGate::new(),
+            }
+        }
+
+        fn next_seq(&mut self) -> u64 {
+            let s = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+            s
+        }
+
+        /// Finds or allocates/evicts an idle slot inside `slots` for `render_client`.
+        /// Never evicts a slot with an active in-flight `last_buf_ptr != 0`.
+        pub(crate) fn bind_slot_in<'a>(
+            slots: &'a mut [RenderSlot],
+            seq: &mut u64,
+            render_client: usize,
+            fmt_override: Option<AudioFormatInfo>,
+            default_fmt: AudioFormatInfo,
+        ) -> Option<&'a mut RenderSlot> {
+            if render_client == 0 {
+                return None;
+            }
+            let cur_seq = *seq;
+            *seq = seq.wrapping_add(1);
+
+            if let Some(idx) = slots.iter().position(|s| s.client_ptr == render_client) {
+                let slot = &mut slots[idx];
+                slot.last_used_seq = cur_seq;
+                if let Some(fmt) = fmt_override {
+                    slot.format = fmt;
+                }
+                return Some(slot);
+            }
+
+            let fmt = fmt_override.unwrap_or(default_fmt);
+            if let Some(idx) = slots.iter().position(|s| s.client_ptr == 0) {
+                let slot = &mut slots[idx];
+                slot.client_ptr = render_client;
+                slot.last_buf_ptr = 0;
+                slot.last_buf_frames = 0;
+                slot.last_used_seq = cur_seq;
+                slot.format = fmt;
+                return Some(slot);
+            }
+
+            let best_idx = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.last_buf_ptr == 0)
+                .min_by_key(|(_, s)| s.last_used_seq)
+                .map(|(i, _)| i)?;
+            let slot = &mut slots[best_idx];
+            slot.client_ptr = render_client;
+            slot.last_buf_ptr = 0;
+            slot.last_buf_frames = 0;
+            slot.last_used_seq = cur_seq;
+            slot.format = fmt;
+            Some(slot)
+        }
+
+        pub(crate) fn bind_format(&mut self, render_client: usize, fmt: AudioFormatInfo) {
+            let _ = Self::bind_slot_in(
+                &mut self.slots,
+                &mut self.seq,
+                render_client,
+                Some(fmt),
+                fmt,
+            );
+        }
+
+        pub(crate) fn record_get_buffer(
+            &mut self,
+            render_client: usize,
+            buf_ptr: usize,
+            frames: u32,
+            default_fmt: AudioFormatInfo,
+        ) {
+            if render_client == 0 {
+                return;
+            }
+            if buf_ptr == 0 || frames == 0 {
+                let cur_seq = self.next_seq();
+                if let Some(slot) = self
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.client_ptr == render_client)
+                {
+                    slot.last_buf_ptr = 0;
+                    slot.last_buf_frames = 0;
+                    slot.last_used_seq = cur_seq;
+                }
+                return;
+            }
+            if let Some(slot) = Self::bind_slot_in(
+                &mut self.slots,
+                &mut self.seq,
+                render_client,
+                None,
+                default_fmt,
+            ) {
+                slot.last_buf_ptr = buf_ptr;
+                slot.last_buf_frames = frames;
+            }
+        }
+
+        pub(crate) fn take_release_buffer(
+            &mut self,
+            render_client: usize,
+        ) -> Option<(usize, u32, AudioFormatInfo)> {
+            if render_client == 0 {
+                return None;
+            }
+            let cur_seq = self.next_seq();
+            let slot = self
+                .slots
+                .iter_mut()
+                .find(|s| s.client_ptr == render_client)?;
+            slot.last_used_seq = cur_seq;
+            let buf_ptr = core::mem::replace(&mut slot.last_buf_ptr, 0);
+            let max_frames = core::mem::replace(&mut slot.last_buf_frames, 0);
+            (buf_ptr != 0).then_some((buf_ptr, max_frames, slot.format))
         }
     }
 
     #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY_CLIENT_SLOT: ClientFormatSlot = ClientFormatSlot::empty();
-    #[allow(clippy::declare_interior_mutable_const)]
-    const EMPTY_RENDER_SLOT: RenderSlot = RenderSlot::empty();
 
     static CLIENT_FORMATS: [ClientFormatSlot; MAX_TRACKED_CLIENTS] =
         [EMPTY_CLIENT_SLOT; MAX_TRACKED_CLIENTS];
-    static RENDER_SLOTS: [RenderSlot; MAX_TRACKED_CLIENTS] =
-        [EMPTY_RENDER_SLOT; MAX_TRACKED_CLIENTS];
+    static RENDER_STATE: Mutex<RenderState> = Mutex::new(RenderState::new());
     static SLOT_USE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     static DEFAULT_MIX_SR: AtomicU32 = AtomicU32::new(48_000);
@@ -747,80 +898,10 @@ pub mod win_wasapi {
         default_mix_format()
     }
 
-    /// Safely binds `render_client` to a [`RenderSlot`].
-    ///
-    /// When all `MAX_TRACKED_CLIENTS` slots are occupied, evicts ONLY the least-recently-used
-    /// **idle** slot (`last_buf_ptr == 0`) via CAS so an in-flight `GetBuffer`..`ReleaseBuffer`
-    /// buffer pointer or format is never clobbered. Returns `None` if every slot has an active
-    /// in-flight buffer.
-    pub(crate) fn bind_render_slot_in(
-        slots: &[RenderSlot],
-        render_client: usize,
-        fmt_override: Option<AudioFormatInfo>,
-    ) -> Option<&RenderSlot> {
-        if render_client == 0 {
-            return None;
-        }
-        let seq = SLOT_USE_SEQ.fetch_add(1, Ordering::Relaxed);
-        for slot in slots {
-            if slot.client_ptr.load(Ordering::Acquire) == render_client {
-                slot.last_used_seq.store(seq, Ordering::Relaxed);
-                if let Some(fmt) = fmt_override {
-                    slot.store_format(fmt);
-                }
-                return Some(slot);
-            }
-        }
-        let fmt = fmt_override.unwrap_or_else(default_mix_format);
-        for slot in slots {
-            if slot
-                .client_ptr
-                .compare_exchange(0, render_client, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                slot.last_buf_ptr.store(0, Ordering::Release);
-                slot.last_buf_frames.store(0, Ordering::Release);
-                slot.last_used_seq.store(seq, Ordering::Relaxed);
-                slot.store_format(fmt);
-                return Some(slot);
-            }
-        }
-        // Table full: evict the least-recently-used IDLE slot (no pending GetBuffer pointer).
-        for _attempt in 0..4 {
-            let candidate = slots
-                .iter()
-                .filter(|s| s.last_buf_ptr.load(Ordering::Acquire) == 0)
-                .min_by_key(|s| s.last_used_seq.load(Ordering::Relaxed));
-            let slot = candidate?;
-            let prev_client = slot.client_ptr.load(Ordering::Acquire);
-            if slot.last_buf_ptr.load(Ordering::Acquire) != 0 {
-                continue;
-            }
-            if slot
-                .client_ptr
-                .compare_exchange(
-                    prev_client,
-                    render_client,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                slot.last_buf_ptr.store(0, Ordering::Release);
-                slot.last_buf_frames.store(0, Ordering::Release);
-                slot.last_used_seq.store(seq, Ordering::Relaxed);
-                slot.store_format(fmt);
-                return Some(slot);
-            }
-        }
-        None
-    }
-
-    fn bind_render_slot(
-        render_client: usize,
-        fmt_override: Option<AudioFormatInfo>,
-    ) -> Option<&'static RenderSlot> {
-        bind_render_slot_in(&RENDER_SLOTS, render_client, fmt_override)
+    fn lock_render_state() -> std::sync::MutexGuard<'static, RenderState> {
+        RENDER_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     unsafe extern "system" fn detour_client_initialize(
@@ -877,7 +958,7 @@ pub mod win_wasapi {
             let (id, render_ptr) = unsafe { (*riid, *ppv as usize) };
             if id == IID_IAUDIO_RENDER_CLIENT {
                 let fmt = lookup_client_format(this as usize);
-                let _ = bind_render_slot(render_ptr, Some(fmt));
+                lock_render_state().bind_format(render_ptr, fmt);
             }
         }
         hr
@@ -896,57 +977,65 @@ pub mod win_wasapi {
         let f: FnGetBuffer = unsafe { core::mem::transmute(orig) };
         // SAFETY: Forwarding original COM arguments unchanged.
         let hr = unsafe { f(this, num_frames_requested, pp_data) };
-        if hr >= 0 && !pp_data.is_null() && acquire_audio_shm_guard(true).is_some() {
+        // Always update or clear `last_buf_ptr` (even while audio tap is disabled) so a stale
+        // freed WASAPI pointer can never survive across enable/disable toggles.
+        let (data_ptr, frames) = if hr >= 0 && !pp_data.is_null() {
             // SAFETY: `pp_data` is non-null and populated by succeeded `GetBuffer`.
-            let data_ptr = unsafe { *pp_data } as usize;
-            if data_ptr != 0
-                && let Some(slot) = bind_render_slot(this as usize, None)
-            {
-                slot.last_buf_frames
-                    .store(num_frames_requested, Ordering::Release);
-                slot.last_buf_ptr.store(data_ptr, Ordering::Release);
-            }
-        }
+            (unsafe { *pp_data } as usize, num_frames_requested)
+        } else {
+            (0, 0)
+        };
+        let def_fmt = default_mix_format();
+        lock_render_state().record_get_buffer(this as usize, data_ptr, frames, def_fmt);
         hr
     }
 
-    unsafe extern "system" fn detour_render_release_buffer(
-        this: *mut c_void,
+    /// Processes the tap/mute side of `IAudioRenderClient::ReleaseBuffer` and returns the
+    /// outgoing `dwFlags` to forward to the real WASAPI `ReleaseBuffer`.
+    ///
+    /// Unconditionally clears `last_buf_ptr` for `render_client` BEFORE checking whether tapping
+    /// is enabled or `num_frames_written > 0`, eliminating stale-pointer UAF across toggles or
+    /// 0-frame releases.
+    pub(crate) fn process_render_release_buffer(
+        state: &mut RenderState,
+        ring: &LockFreeAudioTapRing,
+        shm: Option<&AudioTapSharedState>,
+        render_client: usize,
         num_frames_written: u32,
         dw_flags: u32,
-    ) -> HRESULT {
+        now_ms: u64,
+    ) -> u32 {
+        let taken = state.take_release_buffer(render_client);
         let mut out_flags = dw_flags;
-        if let Some(shm) = acquire_audio_shm_guard(true)
+        if let Some((buf_ptr, max_frames, fmt)) = taken
             && num_frames_written > 0
-            && let Some(slot) = bind_render_slot(this as usize, None)
+            && let Some(shm) = shm
+            && shm.enabled.load(Ordering::Acquire) == 1
         {
-            let buf_ptr = slot.last_buf_ptr.swap(0, Ordering::AcqRel);
-            let max_frames = slot.last_buf_frames.load(Ordering::Acquire);
             let actual_frames = num_frames_written.min(max_frames) as usize;
-            if buf_ptr != 0 && actual_frames > 0 {
-                let fmt = AudioFormatInfo {
-                    sample_rate: slot.sample_rate.load(Ordering::Acquire),
-                    channels: slot.channels.load(Ordering::Acquire) as u16,
-                    bits_per_sample: slot.bits_per_sample.load(Ordering::Acquire) as u16,
-                    is_float: slot.is_float.load(Ordering::Acquire) != 0,
-                };
-                if fmt.is_valid()
-                    && let Some(byte_len) = actual_frames.checked_mul(fmt.block_align())
-                    && byte_len > 0
-                    && byte_len <= MAX_RENDER_BUFFER_BYTES
+            if actual_frames > 0
+                && fmt.is_valid()
+                && let Some(byte_len) = actual_frames.checked_mul(fmt.block_align())
+                && byte_len > 0
+                && byte_len <= MAX_RENDER_BUFFER_BYTES
+            {
+                let flag_silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                // SAFETY: `buf_ptr` was returned by `IAudioRenderClient::GetBuffer(max_frames)`
+                // for this exact `render_client`, `actual_frames <= max_frames`, `byte_len`
+                // passed checked multiplication and sanity bounds, and WASAPI guarantees the
+                // buffer remains exclusively writable until original `ReleaseBuffer` runs.
+                let buf_slice =
+                    unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len) };
+                let is_silent = flag_silent || buf_slice.iter().all(|&b| b == 0);
+                if state
+                    .primary
+                    .should_capture(render_client, is_silent, now_ms)
                 {
-                    let is_silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                    // SAFETY: `buf_ptr` was returned by `IAudioRenderClient::GetBuffer(max_frames)`
-                    // for this exact `this` client, `actual_frames <= max_frames`, `byte_len`
-                    // passed checked multiplication and sanity bounds, and WASAPI guarantees the
-                    // buffer remains exclusively writable until original `ReleaseBuffer` runs.
-                    let buf_slice =
-                        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len) };
-                    let pushed = AUDIO_RING.push_wasapi_pcm(
-                        if is_silent { None } else { Some(buf_slice) },
+                    let pushed = ring.push_wasapi_pcm(
+                        if flag_silent { None } else { Some(buf_slice) },
                         actual_frames,
                         fmt,
-                        is_silent,
+                        flag_silent,
                     );
                     if pushed > 0 {
                         shm.frames_captured
@@ -955,14 +1044,38 @@ pub mod win_wasapi {
                         shm.channels
                             .store(u32::from(fmt.channels), Ordering::Relaxed);
                     }
-                    if shm.mute_local_speaker.load(Ordering::Acquire) == 1 {
-                        zero_render_buffer(buf_slice);
-                        out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
-                        shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
-                    }
+                }
+                if shm.mute_local_speaker.load(Ordering::Acquire) == 1 {
+                    buf_slice.fill(0);
+                    out_flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+                    shm.silenced_buffers.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
+        out_flags
+    }
+
+    unsafe extern "system" fn detour_render_release_buffer(
+        this: *mut c_void,
+        num_frames_written: u32,
+        dw_flags: u32,
+    ) -> HRESULT {
+        let shm_guard = acquire_audio_shm_guard(true);
+        // SAFETY: `GetTickCount64` has no preconditions.
+        let now_ms = unsafe { GetTickCount64() };
+        let out_flags = {
+            let mut st = lock_render_state();
+            process_render_release_buffer(
+                &mut st,
+                &AUDIO_RING,
+                shm_guard.as_deref(),
+                this as usize,
+                num_frames_written,
+                dw_flags,
+                now_ms,
+            )
+        };
+        drop(shm_guard);
 
         let orig = ORIG_RENDER_RELEASE_BUFFER.load(Ordering::Acquire);
         if orig.is_null() {
@@ -995,10 +1108,6 @@ pub mod win_wasapi {
         }
     }
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(core::iter::once(0)).collect()
-    }
-
     /// Ensures the separate `Local\VirtInputAudio_<pid>` mapping is opened if the host created it,
     /// installs WASAPI MinHook detours once, and spawns the sender thread.
     ///
@@ -1013,7 +1122,7 @@ pub mod win_wasapi {
             return false;
         }
         if AUDIO_SHM_PTR.load(Ordering::Acquire).is_null() {
-            let name_w = to_wide_null(&audio_shm_name_with_prefix(prefix, pid));
+            let name_w = crate::win_hook::to_wide_null(&audio_shm_name_with_prefix(prefix, pid));
             // SAFETY: `name_w` is NUL-terminated UTF-16 passed to `OpenFileMappingW`.
             let h_map = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_w.as_ptr()) };
             if h_map != 0 {
@@ -1194,19 +1303,22 @@ pub mod win_wasapi {
 
         let mut ok_render = false;
         // SAFETY: Target addresses were extracted directly from live `AudioSes.dll` COM vtables
-        // and each detour signature matches its COM method ABI identically.
+        // and each detour signature matches its COM method ABI identically. Each trampoline is
+        // stored with `Release` BEFORE enabling its specific target hook (never `enable_all_hooks`).
         unsafe {
             if !init_fn.is_null()
                 && let Ok(orig) =
                     MinHook::create_hook(init_fn, detour_client_initialize as *mut c_void)
             {
                 ORIG_CLIENT_INIT.store(orig, Ordering::Release);
+                let _ = MinHook::enable_hook(init_fn);
             }
             if !get_svc_fn.is_null()
                 && let Ok(orig) =
                     MinHook::create_hook(get_svc_fn, detour_client_get_service as *mut c_void)
             {
                 ORIG_CLIENT_GET_SERVICE.store(orig, Ordering::Release);
+                let _ = MinHook::enable_hook(get_svc_fn);
             }
             if let Ok(orig_gb) =
                 MinHook::create_hook(get_buf_fn, detour_render_get_buffer as *mut c_void)
@@ -1215,8 +1327,11 @@ pub mod win_wasapi {
             {
                 ORIG_RENDER_GET_BUFFER.store(orig_gb, Ordering::Release);
                 ORIG_RENDER_RELEASE_BUFFER.store(orig_rb, Ordering::Release);
-                let _ = MinHook::enable_all_hooks();
-                ok_render = true;
+                if MinHook::enable_hook(get_buf_fn).is_ok()
+                    && MinHook::enable_hook(rel_buf_fn).is_ok()
+                {
+                    ok_render = true;
+                }
             }
         }
 
@@ -1250,6 +1365,7 @@ pub mod win_wasapi {
         let view = AUDIO_SHM_PTR.swap(null_mut(), Ordering::SeqCst);
         let h_map = AUDIO_SHM_HANDLE.swap(0, Ordering::SeqCst) as HANDLE;
         AUDIO_RING.clear();
+        lock_render_state().primary.reset();
 
         // Wait until no audio detour holds an active `AudioShmGuard` before unmapping.
         let mut drained = false;
@@ -1287,6 +1403,7 @@ pub mod win_wasapi {
         while !stop_flag.load(Ordering::Acquire) {
             let Some(shm) = acquire_audio_shm_guard(true) else {
                 AUDIO_RING.clear();
+                lock_render_state().primary.reset();
                 std::thread::sleep(Duration::from_millis(25));
                 continue;
             };
@@ -1328,7 +1445,12 @@ mod tests {
     #[test]
     fn ring_buffer_converts_f32_i16_multichannel_and_encodes_kaud_v1() {
         let ring = LockFreeAudioTapRing::new();
-        let fmt_f32 = AudioFormatInfo::default_48k_f32_stereo();
+        let fmt_f32 = AudioFormatInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            is_float: true,
+        };
         let samples = [0.5f32, -0.5, 1.0, -1.0, 0.25, -0.25, f32::NAN, 2.0];
         let mut raw = Vec::with_capacity(samples.len() * 4);
         for s in samples {
@@ -1362,7 +1484,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]), 7);
         assert_eq!(pkt.len(), KAUD_HEADER_LEN + out.len() * 2);
 
-        zero_render_buffer(&mut raw);
+        raw.fill(0);
         assert!(raw.iter().all(|&b| b == 0));
     }
 
@@ -1407,40 +1529,117 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn bind_render_slot_never_clobbers_active_in_flight_buffers() {
-        use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
-        use win_wasapi::{RenderSlot, bind_render_slot_in};
+        use win_wasapi::{RenderSlot, RenderState};
 
-        let slots: Vec<RenderSlot> = (0..4)
-            .map(|_| RenderSlot {
-                client_ptr: AtomicUsize::new(0),
-                last_buf_ptr: AtomicUsize::new(0),
-                last_buf_frames: AtomicU32::new(0),
-                last_used_seq: AtomicU64::new(0),
-                sample_rate: AtomicU32::new(48_000),
-                channels: AtomicU32::new(2),
-                bits_per_sample: AtomicU32::new(32),
-                is_float: AtomicU32::new(1),
-            })
-            .collect();
+        let def_fmt = AudioFormatInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            is_float: true,
+        };
+        let mut slots = [RenderSlot::empty(); 4];
+        let mut seq = 1u64;
 
         // Fill all 4 slots and mark slots 0, 1, 3 as holding active in-flight GetBuffer pointers.
         for i in 0..4usize {
-            let s = bind_render_slot_in(&slots, 0x1000 + i, None).expect("slot");
+            let s = RenderState::bind_slot_in(&mut slots, &mut seq, 0x1000 + i, None, def_fmt)
+                .expect("slot");
             if i != 2 {
-                s.last_buf_ptr.store(0xDEAD_0000 + i, Ordering::Release);
+                s.last_buf_ptr = 0xDEAD_0000 + i;
             }
         }
 
         // Binding a 5th client MUST evict only idle slot 2, NEVER touching slot 0/1/3!
-        let evicted = bind_render_slot_in(&slots, 0x2000, None).expect("idle slot 2 evicted");
-        assert_eq!(evicted.client_ptr.load(Ordering::Acquire), 0x2000);
-        assert_eq!(slots[0].client_ptr.load(Ordering::Acquire), 0x1000);
-        assert_eq!(slots[0].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0000);
-        assert_eq!(slots[1].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0001);
-        assert_eq!(slots[3].last_buf_ptr.load(Ordering::Acquire), 0xDEAD_0003);
+        let evicted = RenderState::bind_slot_in(&mut slots, &mut seq, 0x2000, None, def_fmt)
+            .expect("idle slot 2 evicted");
+        assert_eq!(evicted.client_ptr, 0x2000);
+        assert_eq!(slots[0].client_ptr, 0x1000);
+        assert_eq!(slots[0].last_buf_ptr, 0xDEAD_0000);
+        assert_eq!(slots[1].last_buf_ptr, 0xDEAD_0001);
+        assert_eq!(slots[3].last_buf_ptr, 0xDEAD_0003);
 
         // Once slot 2 also has an active buffer, a 6th client must safely return None.
-        slots[2].last_buf_ptr.store(0xDEAD_0002, Ordering::Release);
-        assert!(bind_render_slot_in(&slots, 0x3000, None).is_none());
+        slots[2].last_buf_ptr = 0xDEAD_0002;
+        assert!(RenderState::bind_slot_in(&mut slots, &mut seq, 0x3000, None, def_fmt).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn release_buffer_clears_pointer_on_disabled_and_zero_frames_and_gates_primary_stream() {
+        use core::mem::MaybeUninit;
+        use virt_input_protocol::audio::AudioTapSharedState;
+        use win_wasapi::{
+            PRIMARY_STREAM_SWITCH_MS, PrimaryStreamGate, RenderState, process_render_release_buffer,
+        };
+
+        let fmt = AudioFormatInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            is_float: false,
+        };
+        let mut mem = MaybeUninit::<AudioTapSharedState>::zeroed();
+        // SAFETY: `AudioTapSharedState` consists solely of atomic integers where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(true, true, 0);
+
+        let ring = LockFreeAudioTapRing::new();
+        let mut st = RenderState::new();
+        st.bind_format(0xA001, fmt);
+        st.bind_format(0xB002, fmt);
+
+        // 1. Toggling enabled=0 before ReleaseBuffer still clears last_buf_ptr and leaves buffer untouched.
+        let mut buf_a = [0x11u8; 16]; // 4 frames of stereo i16
+        st.record_get_buffer(0xA001, buf_a.as_mut_ptr() as usize, 4, fmt);
+        shm.enabled.store(0, Ordering::Release);
+        let flags_dis = process_render_release_buffer(&mut st, &ring, Some(shm), 0xA001, 4, 0, 100);
+        assert_eq!(flags_dis, 0);
+        assert_eq!(buf_a, [0x11u8; 16], "disabled release must not zero buffer");
+        assert_eq!(ring.available_frames(), 0);
+        // Re-enabling without a new GetBuffer must NOT reuse stale buf_a!
+        shm.enabled.store(1, Ordering::Release);
+        let _ = process_render_release_buffer(&mut st, &ring, Some(shm), 0xA001, 4, 0, 110);
+        assert_eq!(buf_a, [0x11u8; 16], "stale buf_a must never be re-read");
+        assert_eq!(ring.available_frames(), 0);
+
+        // 2. Legal ReleaseBuffer(0, 0) clears last_buf_ptr so subsequent re-release cannot UAF.
+        let mut buf_b = [0x22u8; 16];
+        st.record_get_buffer(0xA001, buf_b.as_mut_ptr() as usize, 4, fmt);
+        let _ = process_render_release_buffer(&mut st, &ring, Some(shm), 0xA001, 0, 0, 120);
+        assert_eq!(buf_b, [0x22u8; 16]);
+        let _ = process_render_release_buffer(&mut st, &ring, Some(shm), 0xA001, 4, 0, 130);
+        assert_eq!(
+            buf_b, [0x22u8; 16],
+            "0-frame release must have cleared buf_b"
+        );
+        assert_eq!(ring.available_frames(), 0);
+
+        // 3. Primary stream gating: stream A captures; concurrent stream B is muted but not interleaved.
+        let mut buf_primary = [0x33u8; 16];
+        let mut buf_secondary = [0x44u8; 16];
+        st.record_get_buffer(0xA001, buf_primary.as_mut_ptr() as usize, 4, fmt);
+        let f_a = process_render_release_buffer(&mut st, &ring, Some(shm), 0xA001, 4, 0, 1000);
+        assert_ne!(f_a & 0x2, 0, "primary muted when mute_local_speaker == 1");
+        assert!(buf_primary.iter().all(|&b| b == 0));
+        assert_eq!(ring.available_frames(), 4);
+
+        st.record_get_buffer(0xB002, buf_secondary.as_mut_ptr() as usize, 4, fmt);
+        let f_b = process_render_release_buffer(&mut st, &ring, Some(shm), 0xB002, 4, 0, 1050);
+        assert_ne!(f_b & 0x2, 0, "secondary still muted");
+        assert!(buf_secondary.iter().all(|&b| b == 0));
+        assert_eq!(
+            ring.available_frames(),
+            4,
+            "secondary stream must not interleave frames into AUDIO_RING"
+        );
+
+        // 4. PrimaryStreamGate switches once primary has been inactive > PRIMARY_STREAM_SWITCH_MS.
+        let mut gate = PrimaryStreamGate::new();
+        assert!(!gate.should_capture(0xA001, true, 500));
+        assert!(gate.should_capture(0xA001, false, 1000));
+        assert!(!gate.should_capture(0xB002, false, 1000 + PRIMARY_STREAM_SWITCH_MS));
+        assert!(gate.should_capture(0xA001, true, 1200));
+        assert!(gate.should_capture(0xB002, false, 1000 + PRIMARY_STREAM_SWITCH_MS + 1));
+        assert!(!gate.should_capture(0xA001, false, 1000 + PRIMARY_STREAM_SWITCH_MS + 50));
     }
 }
