@@ -234,6 +234,8 @@ pub(crate) mod win_hook {
         ) -> HANDLE;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
         fn SetLastError(dw_err_code: DWORD);
+        #[cfg(test)]
+        fn GetLastError() -> DWORD;
         fn GetCurrentProcessId() -> DWORD;
         fn GetTickCount64() -> u64;
         fn Sleep(dw_milliseconds: DWORD);
@@ -302,6 +304,23 @@ pub(crate) mod win_hook {
             pui_num_devices: *mut UINT,
             cb_size: UINT,
         ) -> UINT;
+        #[cfg(test)]
+        fn CreateWindowExW(
+            dw_ex_style: DWORD,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: DWORD,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: HWND,
+            h_menu: HANDLE,
+            h_instance: HMODULE,
+            lp_param: *mut c_void,
+        ) -> HWND;
+        #[cfg(test)]
+        fn DestroyWindow(hwnd: HWND) -> BOOL;
     }
 
     // Global hook & SHM lifecycle state (all atomic / mutex-guarded; zero `static mut`).
@@ -313,9 +332,16 @@ pub(crate) mod win_hook {
     /// Per-HWND original `WndProc` table so overlay chains and retargeting never clobber
     /// another window's original procedure or re-subclass an already-hooked HWND.
     static WNDPROC_MAP: Mutex<Vec<(HWND, isize)>> = Mutex::new(Vec::new());
+    /// Serializes `ensure_wndproc_subclassed` and `safe_unsubclass_window` across UI and worker
+    /// threads; NEVER held across `CallWindowProcW` or `PostMessageW`.
+    static SUBCLASS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static MOUSE_RAW_DEVICE: AtomicIsize = AtomicIsize::new(0x10001);
     static KEYBOARD_RAW_DEVICE: AtomicIsize = AtomicIsize::new(0x10002);
     static LATE_ACTIVATE_SENT: AtomicBool = AtomicBool::new(false);
+
+    fn subclass_lock() -> &'static Mutex<()> {
+        SUBCLASS_LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     fn lookup_orig_wndproc(hwnd: HWND) -> isize {
         let map = WNDPROC_MAP
@@ -570,17 +596,6 @@ pub(crate) mod win_hook {
             wp |= MK_CONTROL;
         }
         wp
-    }
-
-    #[inline]
-    fn set_key_down_with_modifier_alias(shm: &SharedVirtInputState, vk: usize, down: bool) {
-        shm.set_key_down(vk, down);
-        match vk {
-            VK_SHIFT => shm.set_key_down(VK_LSHIFT, down),
-            VK_CONTROL => shm.set_key_down(VK_LCONTROL, down),
-            VK_MENU => shm.set_key_down(VK_LMENU, down),
-            _ => {}
-        }
     }
 
     #[inline]
@@ -1023,8 +1038,12 @@ pub(crate) mod win_hook {
             // SAFETY: `pcb_size` is non-null and holds caller-provided buffer capacity.
             let avail = unsafe { *pcb_size };
             if avail < needed {
-                // SAFETY: `pcb_size` is non-null; report required size per Win32 contract.
-                unsafe { *pcb_size = needed };
+                // SAFETY: `pcb_size` is non-null; report required size and
+                // `ERROR_INSUFFICIENT_BUFFER` per Win32 `GetRawInputData` contract.
+                unsafe {
+                    *pcb_size = needed;
+                    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                }
                 return u32::MAX;
             }
             // SAFETY: `pkt` is a stack-owned `RAWINPUT` with `needed <= size_of::<RAWINPUT>()`,
@@ -1693,7 +1712,7 @@ pub(crate) mod win_hook {
             EVT_KEY_DOWN => {
                 let vk = evt.arg0 as u32;
                 if (vk as usize) < 256 {
-                    set_key_down_with_modifier_alias(shm, vk as usize, true);
+                    shm.set_key_down(vk as usize, true);
                     let (wm_vk, scan, force_ext) = canonical_modifier_wm_vk_and_scan(vk, evt.arg1);
                     let ext = evt.arg2 != 0 || force_ext;
                     crate::dinput_hook::win_dinput::record_key_event(vk, scan, ext, true);
@@ -1715,7 +1734,7 @@ pub(crate) mod win_hook {
             EVT_KEY_UP => {
                 let vk = evt.arg0 as u32;
                 if (vk as usize) < 256 {
-                    set_key_down_with_modifier_alias(shm, vk as usize, false);
+                    shm.set_key_down(vk as usize, false);
                     let (wm_vk, scan, force_ext) = canonical_modifier_wm_vk_and_scan(vk, evt.arg1);
                     let ext = evt.arg2 != 0 || force_ext;
                     crate::dinput_hook::win_dinput::record_key_event(vk, scan, ext, false);
@@ -1864,19 +1883,21 @@ pub(crate) mod win_hook {
                 let hi = evt.arg1 as u32 as u64;
                 let next_hwnd = lo | (hi << 32);
                 if next_hwnd != 0 {
-                    shm.target_hwnd.store(next_hwnd, Ordering::Release);
-                    VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
-                    LATE_ACTIVATE_SENT.store(false, Ordering::Release);
                     let next_native = u64_to_hwnd(next_hwnd);
-                    if next_native != hwnd {
-                        ensure_wndproc_subclassed(shm, next_native);
-                        // SAFETY: `IsWindow` validates arbitrary `HWND` values.
-                        if shm.has_pending_events() && unsafe { IsWindow(next_native) } != 0 {
-                            // SAFETY: `next_native` validated by `IsWindow`; posting wake msg.
-                            unsafe { PostMessageW(next_native, WM_VIRT_INPUT_DISPATCH, 0, 0) };
+                    // SAFETY: `IsWindow` safely validates arbitrary `HWND` values.
+                    if unsafe { IsWindow(next_native) } != 0 {
+                        shm.target_hwnd.store(next_hwnd, Ordering::Release);
+                        VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
+                        LATE_ACTIVATE_SENT.store(false, Ordering::Release);
+                        if next_native != hwnd {
+                            ensure_wndproc_subclassed(shm, next_native);
+                            if shm.has_pending_events() {
+                                // SAFETY: `next_native` validated by `IsWindow`; posting wake msg.
+                                unsafe { PostMessageW(next_native, WM_VIRT_INPUT_DISPATCH, 0, 0) };
+                            }
+                            shm.injected_events_count.fetch_add(1, Ordering::Relaxed);
+                            return true;
                         }
-                        shm.injected_events_count.fetch_add(1, Ordering::Relaxed);
-                        return true;
                     }
                 }
             }
@@ -1899,16 +1920,21 @@ pub(crate) mod win_hook {
         }
 
         if msg == WM_NCDESTROY {
-            safe_unsubclass_window(hwnd);
-            remove_orig_wndproc(hwnd);
-            if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
-                SUBCLASSED_HWND.store(0, Ordering::Release);
-                VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
-                if let Some(shm) = acquire_shm_guard(false) {
-                    shm.wndproc_subclassed.store(0, Ordering::Release);
+            {
+                let _guard = subclass_lock()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                safe_unsubclass_window_locked(hwnd);
+                remove_orig_wndproc(hwnd);
+                if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
+                    SUBCLASSED_HWND.store(0, Ordering::Release);
+                    VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
+                    if let Some(shm) = acquire_shm_guard(false) {
+                        shm.wndproc_subclassed.store(0, Ordering::Release);
+                    }
                 }
             }
-            // SAFETY: Forwarding `WM_NCDESTROY` to original WndProc.
+            // SAFETY: Forwarding `WM_NCDESTROY` to original WndProc (never under `SUBCLASS_LOCK`).
             return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
         }
 
@@ -2164,10 +2190,8 @@ pub(crate) mod win_hook {
         mask
     }
 
-    /// Restores `GWLP_WNDPROC` only if `hook_wndproc` is still the head of the subclass chain.
-    /// If another overlay chained on top of us, leaves `(hwnd, prev_orig)` in `WNDPROC_MAP` so
-    /// `hook_wndproc` keeps forwarding `hwnd`'s messages cleanly as a passthrough.
-    fn safe_unsubclass_window(hwnd: HWND) {
+    /// Caller must hold `subclass_lock()`.
+    fn safe_unsubclass_window_locked(hwnd: HWND) {
         if hwnd == 0 {
             return;
         }
@@ -2192,62 +2216,78 @@ pub(crate) mod win_hook {
         }
     }
 
+    /// Restores `GWLP_WNDPROC` only if `hook_wndproc` is still the head of the subclass chain.
+    /// If another overlay chained on top of us, leaves `(hwnd, prev_orig)` in `WNDPROC_MAP` so
+    /// `hook_wndproc` keeps forwarding `hwnd`'s messages cleanly as a passthrough.
+    fn safe_unsubclass_window(hwnd: HWND) {
+        let _guard = subclass_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        safe_unsubclass_window_locked(hwnd);
+    }
+
     fn ensure_wndproc_subclassed(shm: &SharedVirtInputState, hwnd: HWND) {
-        // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
-        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
-            return;
-        }
-        let current = SUBCLASSED_HWND.load(Ordering::Acquire);
-        if current == hwnd && lookup_orig_wndproc(hwnd) != 0 {
-            shm.wndproc_subclassed.store(1, Ordering::Release);
-            return;
-        }
-        if current != 0 && current != hwnd {
-            safe_unsubclass_window(current);
-            SUBCLASSED_HWND.store(0, Ordering::Release);
-            VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
-            shm.wndproc_subclassed.store(0, Ordering::Release);
-        }
-        // Prune any stale entries whose windows were destroyed without delivering WM_NCDESTROY.
-        {
-            let mut map = WNDPROC_MAP
+        let post_activate = {
+            let _guard = subclass_lock()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // SAFETY: `IsWindow` safely validates arbitrary `HWND` values.
-            map.retain(|&(h, _)| unsafe { IsWindow(h) != 0 });
-        }
-        // If `hook_wndproc` is already in `hwnd`'s chain (e.g. an overlay sat on top of us when
-        // we previously retargeted away), reuse that chain entry without double-subclassing!
-        if lookup_orig_wndproc(hwnd) != 0 {
-            SUBCLASSED_HWND.store(hwnd, Ordering::Release);
-            shm.wndproc_subclassed.store(1, Ordering::Release);
-            // SAFETY: Posting synthetic activation message to valid `hwnd`.
+            // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+            if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+                return;
+            }
+            let current = SUBCLASSED_HWND.load(Ordering::Acquire);
+            if current == hwnd && lookup_orig_wndproc(hwnd) != 0 {
+                shm.wndproc_subclassed.store(1, Ordering::Release);
+                return;
+            }
+            if current != 0 && current != hwnd {
+                safe_unsubclass_window_locked(current);
+                SUBCLASSED_HWND.store(0, Ordering::Release);
+                VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
+                shm.wndproc_subclassed.store(0, Ordering::Release);
+            }
+            // Prune any stale entries whose windows were destroyed without delivering WM_NCDESTROY.
+            {
+                let mut map = WNDPROC_MAP
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // SAFETY: `IsWindow` safely validates arbitrary `HWND` values.
+                map.retain(|&(h, _)| unsafe { IsWindow(h) != 0 });
+            }
+            // If `hook_wndproc` is already in `hwnd`'s chain (e.g. an overlay sat on top of us when
+            // we previously retargeted away), reuse that chain entry without double-subclassing!
+            if lookup_orig_wndproc(hwnd) != 0 {
+                SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+                shm.wndproc_subclassed.store(1, Ordering::Release);
+                true
+            } else {
+                let our_proc = hook_wndproc as *const () as isize;
+                // SAFETY: `hwnd` was validated by `IsWindow`; read current proc BEFORE installing
+                // hook so `WNDPROC_MAP` is populated prior to any UI-thread entry into `hook_wndproc`.
+                let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+                if cur_proc == 0 || cur_proc == our_proc {
+                    false
+                } else {
+                    set_orig_wndproc(hwnd, cur_proc);
+                    // SAFETY: `hook_wndproc` matches `WNDPROC` ABI; `hwnd` was validated by `IsWindow`.
+                    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
+                    if prev == 0 {
+                        remove_orig_wndproc(hwnd);
+                        false
+                    } else {
+                        if prev != cur_proc && prev != our_proc {
+                            set_orig_wndproc(hwnd, prev);
+                        }
+                        SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+                        shm.wndproc_subclassed.store(1, Ordering::Release);
+                        true
+                    }
+                }
+            }
+        };
+        if post_activate {
+            // SAFETY: Posting synthetic activation message to valid `hwnd` (outside `SUBCLASS_LOCK`).
             unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_ACTIVATE, 0, 0) };
-            return;
-        }
-
-        let our_proc = hook_wndproc as *const () as isize;
-        // SAFETY: `hwnd` was validated by `IsWindow`; read current proc BEFORE installing hook
-        // so `WNDPROC_MAP` is populated prior to any UI-thread entry into `hook_wndproc`.
-        let cur_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
-        if cur_proc == 0 || cur_proc == our_proc {
-            return;
-        }
-        set_orig_wndproc(hwnd, cur_proc);
-        // SAFETY: `hook_wndproc` matches `WNDPROC` ABI; `hwnd` was validated by `IsWindow`.
-        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, our_proc) };
-        if prev == 0 {
-            remove_orig_wndproc(hwnd);
-            return;
-        }
-        if prev != cur_proc && prev != our_proc {
-            set_orig_wndproc(hwnd, prev);
-        }
-        SUBCLASSED_HWND.store(hwnd, Ordering::Release);
-        shm.wndproc_subclassed.store(1, Ordering::Release);
-        // SAFETY: Posting synthetic activation message to valid `hwnd`.
-        unsafe {
-            PostMessageW(hwnd, WM_VIRT_INPUT_ACTIVATE, 0, 0);
         }
     }
 
@@ -2433,21 +2473,24 @@ pub(crate) mod win_hook {
                     unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_DISPATCH, 0, 0) };
                 }
                 was_active = true;
-            } else if (was_active || detach_req) && !detach_handled {
-                detach_handled = true;
-                was_active = false;
-                shm.reset_all_gamepads_neutral();
-                crate::dinput_hook::win_dinput::reset_pending_state();
-                VIRTUAL_CAPTURE_HWND.store(0, Ordering::Release);
+            } else {
                 // SAFETY: `IsWindow` validates arbitrary `HWND`.
                 let hwnd_alive = hwnd != 0 && unsafe { IsWindow(hwnd) } != 0;
+                if (was_active || detach_req) && !detach_handled {
+                    detach_handled = true;
+                    was_active = false;
+                    crate::dinput_hook::win_dinput::reset_pending_state();
+                    VIRTUAL_CAPTURE_HWND.store(0, Ordering::Release);
+                    if valid && !hwnd_alive {
+                        shm.clear_all_keys();
+                    }
+                }
                 if hwnd_alive && shm.has_pending_events() {
-                    // Preserve `shm.key_states` so `EVT_RELEASE_ALL` on the UI thread emits
-                    // `WM_KEYUP`/`WM_*BUTTONUP`/RawInput up before clearing SHM keys.
+                    // Always wake the UI thread to drain pending events (e.g. `EVT_RELEASE_ALL`
+                    // enqueued right after `active = 0` or `detach_requested = 1`), even after
+                    // `detach_handled` is already set.
                     // SAFETY: `hwnd` was validated by `IsWindow`; posting wake msg.
                     unsafe { PostMessageW(hwnd, WM_VIRT_INPUT_DISPATCH, 0, 0) };
-                } else {
-                    shm.clear_all_keys();
                 }
             }
 
@@ -2674,6 +2717,25 @@ pub(crate) mod win_hook {
                 assert_eq!(out2.data.keyboard.vkey, 0x41);
             }
 
+            // Undersized buffer must report required size AND set ERROR_INSUFFICIENT_BUFFER.
+            let mut tiny = [0u8; 4];
+            let mut tiny_sz = tiny.len() as UINT;
+            // SAFETY: Valid stack buffer with matching byte length.
+            let ret_tiny = unsafe {
+                SetLastError(0);
+                detour_get_raw_input_data(
+                    h1,
+                    RID_INPUT,
+                    tiny.as_mut_ptr() as *mut c_void,
+                    &mut tiny_sz,
+                    size_of::<RAWINPUTHEADER>() as UINT,
+                )
+            };
+            assert_eq!(ret_tiny, u32::MAX);
+            assert_eq!(tiny_sz, p1.header.dw_size);
+            // SAFETY: Reading thread last-error immediately after `detour_get_raw_input_data`.
+            assert_eq!(unsafe { GetLastError() }, ERROR_INSUFFICIENT_BUFFER);
+
             drop(g2);
             assert!(read_synth_rawinput(h2).is_none());
             assert!(read_synth_rawinput(h1).is_some());
@@ -2774,7 +2836,7 @@ pub(crate) mod win_hook {
             shm.active.store(1, Ordering::Release);
             let _guard = ScopedShmTestGuard::install(shm);
 
-            set_key_down_with_modifier_alias(shm, VK_CONTROL, true);
+            shm.set_key_down(VK_CONTROL, true);
             shm.set_key_down(VK_LBUTTON, true);
             let mut kb = [0u8; 256];
             // SAFETY: Valid 256-byte stack buffer.
@@ -2793,7 +2855,7 @@ pub(crate) mod win_hook {
             }
             assert_ne!(mouse_wparam_from_shm(shm) & MK_CONTROL, 0);
 
-            set_key_down_with_modifier_alias(shm, VK_CONTROL, false);
+            shm.set_key_down(VK_CONTROL, false);
             shm.set_key_down(VK_LBUTTON, false);
             assert_eq!(mouse_wparam_from_shm(shm) & MK_CONTROL, 0);
             assert_eq!(
@@ -3019,7 +3081,7 @@ pub(crate) mod win_hook {
             shm.active.store(1, Ordering::Release);
             let _guard = ScopedShmTestGuard::install(shm);
 
-            set_key_down_with_modifier_alias(shm, VK_LSHIFT, true);
+            shm.set_key_down(VK_LSHIFT, true);
             // SAFETY: Calling detours directly under scoped test SHM.
             unsafe {
                 assert_ne!(
@@ -3038,20 +3100,53 @@ pub(crate) mod win_hook {
             }
 
             // Hold both LSHIFT and RSHIFT, drain latches, then release LSHIFT: must NOT re-latch VK_SHIFT
-            set_key_down_with_modifier_alias(shm, VK_RSHIFT, true);
+            shm.set_key_down(VK_RSHIFT, true);
             // SAFETY: Draining latch bits under scoped test SHM.
             unsafe {
                 let _ = detour_get_async_key_state(VK_SHIFT as i32);
                 let _ = detour_get_async_key_state(VK_LSHIFT as i32);
                 let _ = detour_get_async_key_state(VK_RSHIFT as i32);
             }
-            set_key_down_with_modifier_alias(shm, VK_LSHIFT, false);
+            shm.set_key_down(VK_LSHIFT, false);
             // SAFETY: Calling detour directly under scoped test SHM.
             let shift_after_release = unsafe { detour_get_async_key_state(VK_SHIFT as i32) } as u16;
             assert_eq!(
                 shift_after_release, 0x8000,
                 "releasing VK_LSHIFT while VK_RSHIFT held must keep VK_SHIFT down with zero false latch"
             );
+
+            // Single-layer aliasing: holding LSHIFT + generic SHIFT and releasing generic SHIFT
+            // must NOT prematurely clear LSHIFT, and pressing generic SHIFT must NOT double-latch!
+            shm.set_key_down(VK_RSHIFT, false);
+            shm.set_key_down(VK_LSHIFT, true);
+            shm.set_key_down(VK_SHIFT, true);
+            shm.set_key_down(VK_SHIFT, false);
+            // SAFETY: Calling detour directly under scoped test SHM.
+            assert_ne!(
+                unsafe { detour_get_async_key_state(VK_LSHIFT as i32) } & (0x8000u16 as SHORT),
+                0,
+                "releasing generic VK_SHIFT must not clear VK_LSHIFT"
+            );
+            shm.set_key_down(VK_LSHIFT, false);
+            // SAFETY: Draining latches before testing single-latch behavior.
+            unsafe {
+                let _ = detour_get_async_key_state(VK_LSHIFT as i32);
+                let _ = detour_get_async_key_state(VK_RSHIFT as i32);
+                let _ = detour_get_async_key_state(VK_SHIFT as i32);
+            }
+            shm.set_key_down(VK_SHIFT, true);
+            // SAFETY: Calling detours directly under scoped test SHM.
+            let r_poll = unsafe { detour_get_async_key_state(VK_RSHIFT as i32) } as u16;
+            let l_poll = unsafe { detour_get_async_key_state(VK_LSHIFT as i32) } as u16;
+            assert_eq!(
+                r_poll, 0x8001,
+                "first L/R poll consumes generic VK_SHIFT latch"
+            );
+            assert_eq!(
+                l_poll, 0x8000,
+                "second L/R poll must NOT observe a duplicate latch"
+            );
+            shm.set_key_down(VK_SHIFT, false);
         }
 
         thread_local! {
@@ -3125,7 +3220,7 @@ pub(crate) mod win_hook {
             });
 
             // 3. EVT_RELEASE_ALL emits canonical WM_KEYUP + WM_*BUTTONUP + WM_INPUT before clearing SHM
-            set_key_down_with_modifier_alias(shm, VK_RSHIFT, true);
+            shm.set_key_down(VK_RSHIFT, true);
             shm.set_key_down(0x41, true);
             shm.set_key_down(VK_LBUTTON, true);
             MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
@@ -3152,11 +3247,51 @@ pub(crate) mod win_hook {
                 assert!(log.iter().filter(|&&(_, m, _, _)| m == WM_INPUT).count() >= 3);
             });
 
-            // 4. EVT_RETARGET_HWND clears focus/activate state and signals batch stop so queued
-            //    events for H2 are NOT dispatched on old H1
+            // 4a. EVT_RETARGET_HWND with an invalid/stale HWND must NOT overwrite `target_hwnd`
             VIRTUAL_FOCUS_HWND.store(0x9999, Ordering::Release);
             LATE_ACTIVATE_SENT.store(true, Ordering::Release);
-            assert!(shm.push_event(VirtInputEvent::new(EVT_RETARGET_HWND, 0x2222, 0, 0)));
+            // SAFETY: Calling UI dispatch helper with invalid `0x2222` HWND.
+            let stop_invalid = unsafe {
+                dispatch_single_event_on_ui_thread(
+                    orig,
+                    0x1111,
+                    shm,
+                    VirtInputEvent::new(EVT_RETARGET_HWND, 0x2222, 0, 0),
+                )
+            };
+            assert!(!stop_invalid, "invalid HWND retarget must not abort batch");
+            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), 0x1111);
+            assert_eq!(VIRTUAL_FOCUS_HWND.load(Ordering::Acquire), 0x9999);
+            assert!(LATE_ACTIVATE_SENT.load(Ordering::Acquire));
+
+            // 4b. EVT_RETARGET_HWND with a real live HWND clears focus/activate state, subclasses
+            //     the new window under SUBCLASS_LOCK, and signals batch stop so queued events for
+            //     H2 are NOT dispatched on old H1
+            let class_w = to_wide_null("STATIC");
+            let title_w = to_wide_null("");
+            // SAFETY: Creating an invisible message-capable test window owned by this thread.
+            let h_real = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_w.as_ptr(),
+                    title_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                )
+            };
+            assert_ne!(h_real, 0, "CreateWindowExW(STATIC) must succeed");
+            let h_u64 = hwnd_to_u64(h_real);
+            let h_lo = (h_u64 & 0xFFFF_FFFF) as u32 as i32;
+            let h_hi = ((h_u64 >> 32) & 0xFFFF_FFFF) as u32 as i32;
+
+            assert!(shm.push_event(VirtInputEvent::new(EVT_RETARGET_HWND, h_lo, h_hi, 0)));
             assert!(shm.push_event(VirtInputEvent::new(EVT_ACTIVATE_WINDOW, 0, 0, 0)));
 
             let mut drained = 0usize;
@@ -3172,7 +3307,7 @@ pub(crate) mod win_hook {
                 drained, 1,
                 "dispatch loop must break right after EVT_RETARGET_HWND"
             );
-            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), 0x2222);
+            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), h_u64);
             assert_eq!(VIRTUAL_FOCUS_HWND.load(Ordering::Acquire), 0);
             assert!(!LATE_ACTIVATE_SENT.load(Ordering::Acquire));
             assert_eq!(
@@ -3180,6 +3315,12 @@ pub(crate) mod win_hook {
                 Some(VirtInputEvent::new(EVT_ACTIVATE_WINDOW, 0, 0, 0)),
                 "subsequent queued event must remain in ring for H2"
             );
+
+            // Clean up real window before dropping test SHM guard.
+            safe_unsubclass_window(h_real);
+            SUBCLASSED_HWND.store(0, Ordering::Release);
+            // SAFETY: Destroying test-owned window after restoring its original WndProc.
+            unsafe { DestroyWindow(h_real) };
         }
     }
 }

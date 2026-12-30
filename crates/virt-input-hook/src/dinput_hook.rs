@@ -397,12 +397,12 @@ pub(crate) mod win_dinput {
         st.devices.push((addr, kind));
     }
 
-    fn register_device(ptr: *mut c_void, kind: DeviceKind) {
+    fn register_device(ptr: *mut c_void, kind: Option<DeviceKind>) {
         if ptr.is_null() {
             return;
         }
         if let Ok(mut st) = runtime().lock() {
-            cache_device_locked(&mut st, ptr as usize, Some(kind));
+            cache_device_locked(&mut st, ptr as usize, kind);
         }
     }
 
@@ -454,11 +454,15 @@ pub(crate) mod win_dinput {
         {
             return *cached;
         }
-        let classified = classify_device_via_com(this).flatten();
-        if let Ok(mut st) = runtime().lock() {
-            cache_device_locked(&mut st, addr, classified);
+        // Cache ONLY when `GetDeviceInfo` succeeded (`Some(kind_opt)`), never on COM error (`None`).
+        if let Some(kind_opt) = classify_device_via_com(this) {
+            if let Ok(mut st) = runtime().lock() {
+                cache_device_locked(&mut st, addr, kind_opt);
+            }
+            kind_opt
+        } else {
+            None
         }
-        classified
     }
 
     fn is_virtualized_device(shm: &SharedVirtInputState, this: *mut c_void) -> bool {
@@ -824,6 +828,24 @@ pub(crate) mod win_dinput {
         }
     }
 
+    /// Determines the device classification for a newly created `IDirectInputDevice8`:
+    /// fast-paths `GUID_SYS_KEYBOARD` / `GUID_SYS_MOUSE`, and queries `GetDeviceInfo` for
+    /// all other instance GUIDs so enumerated keyboards, mice, or non-gamepad HIDs are never
+    /// misclassified as `Gamepad`. Returns `None` on transient COM error (leaving uncached).
+    fn classify_created_device(rguid: *const GUID, dev: *mut c_void) -> Option<Option<DeviceKind>> {
+        if !rguid.is_null() {
+            // SAFETY: `rguid` was validated non-null and points to a `GUID`.
+            let g = unsafe { *rguid };
+            if g == GUID_SYS_KEYBOARD {
+                return Some(Some(DeviceKind::Keyboard));
+            }
+            if g == GUID_SYS_MOUSE {
+                return Some(Some(DeviceKind::Mouse));
+            }
+        }
+        classify_device_via_com(dev)
+    }
+
     fn handle_create_device(
         slot: usize,
         this: *mut c_void,
@@ -843,20 +865,9 @@ pub(crate) mod win_dinput {
             // SAFETY: Successful `CreateDevice` wrote a valid COM pointer into `*lplp_dev`.
             let dev = unsafe { *lplp_dev };
             if !dev.is_null() {
-                let kind = if !rguid.is_null() {
-                    // SAFETY: `rguid` was validated non-null and points to a `GUID`.
-                    let g = unsafe { *rguid };
-                    if g == GUID_SYS_KEYBOARD {
-                        DeviceKind::Keyboard
-                    } else if g == GUID_SYS_MOUSE {
-                        DeviceKind::Mouse
-                    } else {
-                        DeviceKind::Gamepad
-                    }
-                } else {
-                    DeviceKind::Gamepad
-                };
-                register_device(dev, kind);
+                if let Some(kind_opt) = classify_created_device(rguid, dev) {
+                    register_device(dev, kind_opt);
+                }
                 hook_device_vtable(dev);
             }
         }
@@ -1037,8 +1048,13 @@ pub(crate) mod win_dinput {
                     found
                 } else {
                     drop(st);
-                    classified_now = Some(classify_device_via_com(this).flatten());
-                    continue;
+                    match classify_device_via_com(this) {
+                        Some(found) => {
+                            classified_now = Some(found);
+                            continue;
+                        }
+                        None => break,
+                    }
                 };
 
                 let queue = match kind {
@@ -1647,6 +1663,275 @@ pub(crate) mod win_dinput {
             );
             assert_eq!(hr_other, DIERR_INVALIDPARAM);
             assert_eq!(other_dev.gdi_calls.load(Ordering::Relaxed), 1);
+        }
+
+        #[repr(C)]
+        struct FakeAnsiOrFlakyDevice {
+            vtbl: *const [*mut c_void; 16],
+            dev_type: DWORD,
+            expected_size: DWORD,
+            fail_calls_remaining: AtomicU32,
+            gdi_calls: AtomicU32,
+        }
+
+        unsafe extern "system" fn fake_get_device_info_ansi_or_flaky(
+            this: *mut c_void,
+            pdidi: *mut c_void,
+        ) -> HRESULT {
+            // SAFETY: `this` is a `FakeAnsiOrFlakyDevice` created by our unit test.
+            let dev = unsafe { &*(this as *const FakeAnsiOrFlakyDevice) };
+            dev.gdi_calls.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Caller passes a 4-byte-aligned buffer of at least `DIDEVICEINSTANCEA_SIZE` (580 B).
+            let words = unsafe { core::slice::from_raw_parts_mut(pdidi as *mut u32, 10) };
+            let rem = dev.fail_calls_remaining.load(Ordering::Acquire);
+            if rem > 0 {
+                dev.fail_calls_remaining.fetch_sub(1, Ordering::AcqRel);
+                return DIERR_INVALIDPARAM;
+            }
+            if words[0] != dev.expected_size {
+                return DIERR_INVALIDPARAM;
+            }
+            words[9] = dev.dev_type;
+            DI_OK
+        }
+
+        #[test]
+        fn ansi_device_info_580b_transient_error_not_cached_and_non_sys_guid_classification() {
+            assert_eq!(DIDEVICEINSTANCEA_SIZE, 580);
+            assert_eq!(DIDEVICEINSTANCEW_SIZE, 1100);
+
+            let mut vtbl = [null_mut(); 16];
+            vtbl[VTBL_DIDEV_GET_DEVICE_INFO] =
+                fake_get_device_info_ansi_or_flaky as *const () as *mut c_void;
+
+            // 1. ANSI device rejecting 1100B (W) and accepting 580B (A)
+            let mut ansi_mouse = FakeAnsiOrFlakyDevice {
+                vtbl: &vtbl,
+                dev_type: DI8DEVTYPE_MOUSE,
+                expected_size: DIDEVICEINSTANCEA_SIZE,
+                fail_calls_remaining: AtomicU32::new(0),
+                gdi_calls: AtomicU32::new(0),
+            };
+            let ansi_ptr = (&mut ansi_mouse as *mut FakeAnsiOrFlakyDevice) as *mut c_void;
+            assert_eq!(lookup_or_classify_device(ansi_ptr), Some(DeviceKind::Mouse));
+            // Tried W (1100 -> fail), then A (580 -> success) = 2 calls, then cached!
+            assert_eq!(ansi_mouse.gdi_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(lookup_or_classify_device(ansi_ptr), Some(DeviceKind::Mouse));
+            assert_eq!(ansi_mouse.gdi_calls.load(Ordering::Relaxed), 2);
+
+            // 2. Transient GetDeviceInfo failure (both W and A fail) must NOT be cached
+            let mut flaky_kb = FakeAnsiOrFlakyDevice {
+                vtbl: &vtbl,
+                dev_type: DI8DEVTYPE_KEYBOARD,
+                expected_size: DIDEVICEINSTANCEW_SIZE,
+                fail_calls_remaining: AtomicU32::new(2), // fails first W + A attempt
+                gdi_calls: AtomicU32::new(0),
+            };
+            let flaky_ptr = (&mut flaky_kb as *mut FakeAnsiOrFlakyDevice) as *mut c_void;
+            assert_eq!(lookup_or_classify_device(flaky_ptr), None);
+            assert_eq!(flaky_kb.gdi_calls.load(Ordering::Relaxed), 2);
+            // Next attempt retries GetDeviceInfo and succeeds, then caches!
+            assert_eq!(
+                lookup_or_classify_device(flaky_ptr),
+                Some(DeviceKind::Keyboard)
+            );
+            assert_eq!(flaky_kb.gdi_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(
+                lookup_or_classify_device(flaky_ptr),
+                Some(DeviceKind::Keyboard)
+            );
+            assert_eq!(flaky_kb.gdi_calls.load(Ordering::Relaxed), 3);
+
+            // 3. Non-sys EnumDevices GUID classifies via COM instead of blindly defaulting to Gamepad
+            let custom_guid = GUID {
+                data1: 0x1234_5678,
+                data2: 0x9ABC,
+                data3: 0xDEF0,
+                data4: [1, 2, 3, 4, 5, 6, 7, 8],
+            };
+            let mut non_gp = FakeAnsiOrFlakyDevice {
+                vtbl: &vtbl,
+                dev_type: 0x11, // DI8DEVTYPE_DEVICE (non-virtualized HID)
+                expected_size: DIDEVICEINSTANCEA_SIZE,
+                fail_calls_remaining: AtomicU32::new(0),
+                gdi_calls: AtomicU32::new(0),
+            };
+            let non_gp_ptr = (&mut non_gp as *mut FakeAnsiOrFlakyDevice) as *mut c_void;
+            assert_eq!(
+                classify_created_device(&custom_guid, ansi_ptr),
+                Some(Some(DeviceKind::Mouse))
+            );
+            assert_eq!(
+                classify_created_device(&custom_guid, non_gp_ptr),
+                Some(None),
+                "non-gamepad HID with custom GUID must not be misclassified as Gamepad"
+            );
+            assert_eq!(
+                classify_created_device(&GUID_SYS_KEYBOARD, non_gp_ptr),
+                Some(Some(DeviceKind::Keyboard))
+            );
+            assert_eq!(
+                classify_created_device(&GUID_SYS_MOUSE, non_gp_ptr),
+                Some(Some(DeviceKind::Mouse))
+            );
+
+            // Clean up stack addresses from global cache so later tests remain hermetic.
+            if let Ok(mut st) = runtime().lock() {
+                let ptrs = [ansi_ptr as usize, flaky_ptr as usize, non_gp_ptr as usize];
+                st.devices.retain(|(a, _)| !ptrs.contains(a));
+            }
+        }
+
+        static LAST_COOP_FLAGS: AtomicU32 = AtomicU32::new(0);
+        static COOP_RETURN_HR: AtomicI32 = AtomicI32::new(DI_OK);
+
+        unsafe extern "system" fn mock_set_coop(
+            _this: *mut c_void,
+            _hwnd: HWND,
+            dw_flags: DWORD,
+        ) -> HRESULT {
+            LAST_COOP_FLAGS.store(dw_flags, Ordering::Release);
+            COOP_RETURN_HR.load(Ordering::Acquire)
+        }
+
+        #[test]
+        fn handle_get_device_state_and_handle_set_coop_cover_all_devices_and_flags() {
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where zeroed is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(0x9999, 0, 0);
+            shm.active.store(1, Ordering::Release);
+            let _shm_guard = ScopedTestShm::install(shm);
+            let _hooked = ScopedDInputHooked::enable();
+            reset_pending_state();
+
+            // 1. handle_get_device_state: Keyboard (256B), Mouse (16B/20B), Gamepad (80B/272B), null
+            shm.set_key_down(0x57, true); // 'W' -> DIK 0x11
+            let mut kb = [0u8; 256];
+            assert_eq!(
+                handle_get_device_state(0, null_mut(), 256, kb.as_mut_ptr() as *mut c_void),
+                DI_OK
+            );
+            assert_eq!(kb[0x11], 0x80);
+            assert_eq!(
+                handle_get_device_state(0, null_mut(), 256, null_mut()),
+                E_POINTER
+            );
+
+            shm.set_key_down(VK_LBUTTON as usize, true);
+            record_mouse_delta(7, -3, 120);
+            let mut ms = DIMOUSESTATE::default();
+            assert_eq!(
+                handle_get_device_state(
+                    0,
+                    null_mut(),
+                    size_of::<DIMOUSESTATE>() as DWORD,
+                    (&mut ms as *mut DIMOUSESTATE) as *mut c_void,
+                ),
+                DI_OK
+            );
+            assert_eq!(
+                (ms.l_x, ms.l_y, ms.l_z, ms.rgb_buttons[0]),
+                (7, -3, 120, 0x80)
+            );
+
+            record_mouse_delta(-4, 9, 0);
+            let mut ms2 = DIMOUSESTATE2::default();
+            assert_eq!(
+                handle_get_device_state(
+                    0,
+                    null_mut(),
+                    size_of::<DIMOUSESTATE2>() as DWORD,
+                    (&mut ms2 as *mut DIMOUSESTATE2) as *mut c_void,
+                ),
+                DI_OK
+            );
+            assert_eq!((ms2.l_x, ms2.l_y, ms2.rgb_buttons[0]), (-4, 9, 0x80));
+
+            shm.set_gamepad_state(
+                0,
+                GamepadState {
+                    buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_DPAD_UP,
+                    left_trigger: 0,
+                    right_trigger: 0,
+                    thumb_lx: 32_767,
+                    thumb_ly: 0,
+                    thumb_rx: 0,
+                    thumb_ry: 0,
+                },
+            );
+            let mut js = DIJOYSTATE::default();
+            assert_eq!(
+                handle_get_device_state(
+                    0,
+                    null_mut(),
+                    size_of::<DIJOYSTATE>() as DWORD,
+                    (&mut js as *mut DIJOYSTATE) as *mut c_void,
+                ),
+                DI_OK
+            );
+            assert_eq!(js.rgb_buttons[0], 0x80);
+            assert_eq!(js.rgdw_pov[0], 0);
+            assert_eq!(js.l_x, 65_535);
+
+            let mut js2 = DIJOYSTATE2::default();
+            assert_eq!(
+                handle_get_device_state(
+                    0,
+                    null_mut(),
+                    size_of::<DIJOYSTATE2>() as DWORD,
+                    (&mut js2 as *mut DIJOYSTATE2) as *mut c_void,
+                ),
+                DI_OK
+            );
+            assert_eq!(js2.rgb_buttons[0], 0x80);
+            assert_eq!(js2.l_x, 65_535);
+
+            // 2. handle_set_coop: rewrites EXCLUSIVE|FOREGROUND when active, passes through when inactive
+            struct ScopedOrigSetCoop {
+                slot: usize,
+                prev: *mut c_void,
+            }
+            impl Drop for ScopedOrigSetCoop {
+                fn drop(&mut self) {
+                    ORIG_SET_COOP[self.slot].store(self.prev, Ordering::Release);
+                }
+            }
+            let slot = MAX_VTABLE_VARIANTS - 1;
+            let _orig_guard = ScopedOrigSetCoop {
+                slot,
+                prev: ORIG_SET_COOP[slot]
+                    .swap(mock_set_coop as *const () as *mut c_void, Ordering::AcqRel),
+            };
+            LAST_COOP_FLAGS.store(0, Ordering::Release);
+            COOP_RETURN_HR.store(DI_OK, Ordering::Release);
+
+            let hr_active =
+                handle_set_coop(slot, null_mut(), 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND);
+            assert_eq!(hr_active, DI_OK);
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
+            );
+
+            // When active, even if underlying SetCooperativeLevel fails, returns DI_OK
+            COOP_RETURN_HR.store(DIERR_INVALIDPARAM, Ordering::Release);
+            assert_eq!(
+                handle_set_coop(slot, null_mut(), 0x9999, DISCL_EXCLUSIVE),
+                DI_OK
+            );
+
+            // When inactive, original flags and HRESULT pass through unchanged
+            shm.active.store(0, Ordering::Release);
+            COOP_RETURN_HR.store(DIERR_INVALIDPARAM, Ordering::Release);
+            assert_eq!(
+                handle_set_coop(slot, null_mut(), 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND,),
+                DIERR_INVALIDPARAM
+            );
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_EXCLUSIVE | DISCL_FOREGROUND
+            );
         }
     }
 }
