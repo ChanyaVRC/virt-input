@@ -298,6 +298,44 @@ fn cli_oneshot_click_e2e() {
         target.observed
     );
 
+    // 2nd consecutive one-shot on the SAME PID (single-event `text "Z"` with `--timing instant`):
+    // verifies `wait_ring_drained` does not exit immediately due to cumulative `dll_events_processed`.
+    let output2 = Command::new(cli_bin)
+        .args([
+            "text",
+            "--pid",
+            &target.pid.to_string(),
+            "--hwnd",
+            &target.hwnd.to_string(),
+            "--dll",
+            dll_path.to_str().expect("utf8 dll path"),
+            "--policy",
+            "target-only",
+            "--timing",
+            "instant",
+            "Z",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("run 2nd virt-input-cli text");
+
+    assert!(
+        output2.status.success(),
+        "2nd oneshot text failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output2.stdout),
+        String::from_utf8_lossy(&output2.stderr)
+    );
+    let reply2: Value =
+        serde_json::from_slice(&output2.stdout).expect("2nd oneshot text reply JSON");
+    assert_eq!(reply2["ok"], Value::Bool(true), "reply2: {reply2}");
+
+    let received = target.wait_for_text("Z", Duration::from_secs(3));
+    assert_eq!(
+        received, "Z",
+        "target missed 2nd consecutive oneshot text; observed={:?}",
+        target.observed
+    );
+
     let t_status = target.wait_exit();
     assert!(t_status.success(), "target exited with {t_status}");
 }

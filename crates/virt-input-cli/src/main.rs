@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use virt_input_host::{
     AntiCheatPolicy, AttachConfig, CoordSpace, GamepadState, MouseButton, TimingProfile,
     VirtInputError, VirtInputSession,
@@ -274,12 +274,6 @@ enum Commands {
         rx: i16,
         #[arg(long, allow_hyphen_values = true, default_value_t = 0)]
         ry: i16,
-        /// Disconnect the virtual gamepad slot instead of writing input state.
-        #[arg(long)]
-        disconnect: bool,
-        /// Reset the virtual gamepad slot to neutral while keeping it connected.
-        #[arg(long)]
-        reset: bool,
         /// Milliseconds to hold the gamepad state before detaching (use `session` for continuous holds).
         #[arg(long, default_value_t = 100)]
         hold_ms: u64,
@@ -524,8 +518,14 @@ fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (V
         },
         SessionCommand::ReleaseAll => unit_reply(session.release_all()),
         SessionCommand::Status => (json!({"ok": true, "status": session.status()}), false),
-        SessionCommand::Detach => (json!({"ok": true, "event": "detached"}), true),
-        SessionCommand::Quit => (json!({"ok": true, "event": "quit"}), true),
+        SessionCommand::Detach => {
+            let _ = session.detach_now();
+            (json!({"ok": true, "event": "detached"}), true)
+        }
+        SessionCommand::Quit => {
+            let _ = session.detach_now();
+            (json!({"ok": true, "event": "quit"}), true)
+        }
     }
 }
 
@@ -682,21 +682,7 @@ fn run_session(target: &TargetArgs) -> ExitCode {
     code
 }
 
-fn wait_for_events_drained(session: &VirtInputSession, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let st = session.status();
-        if st.events_sent == 0 || st.dll_events_processed >= st.events_sent {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn run_oneshot<F>(target: &TargetArgs, action: F) -> ExitCode
+fn run_oneshot<F>(target: &TargetArgs, drain_ring: bool, action: F) -> ExitCode
 where
     F: FnOnce(&VirtInputSession) -> Result<Value, String>,
 {
@@ -708,8 +694,8 @@ where
         }
     };
     let result = action(&session);
-    if result.is_ok() {
-        wait_for_events_drained(&session, ONESHOT_DRAIN_TIMEOUT);
+    if drain_ring && result.is_ok() {
+        let _ = session.wait_ring_drained(ONESHOT_DRAIN_TIMEOUT);
     }
     session.detach();
     match result {
@@ -727,15 +713,15 @@ where
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Status { target } => {
-            run_oneshot(&target, |s| Ok(json!({"ok": true, "status": s.status()})))
-        }
+        Commands::Status { target } => run_oneshot(&target, false, |s| {
+            Ok(json!({"ok": true, "status": s.status()}))
+        }),
         Commands::Move {
             target,
             x,
             y,
             buttons_mask,
-        } => run_oneshot(&target, |s| {
+        } => run_oneshot(&target, true, |s| {
             s.send_mouse_move(x, y, buttons_mask)
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
@@ -745,7 +731,7 @@ fn main() -> ExitCode {
             x,
             y,
             button,
-        } => run_oneshot(&target, |s| {
+        } => run_oneshot(&target, true, |s| {
             s.send_mouse_click(x, y, button.into())
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
@@ -755,7 +741,7 @@ fn main() -> ExitCode {
             x,
             y,
             button,
-        } => run_oneshot(&target, |s| {
+        } => run_oneshot(&target, true, |s| {
             s.send_mouse_double_click(x, y, button.into())
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
@@ -767,12 +753,12 @@ fn main() -> ExitCode {
             to_x,
             to_y,
             button,
-        } => run_oneshot(&target, |s| {
+        } => run_oneshot(&target, true, |s| {
             s.send_mouse_drag(from_x, from_y, to_x, to_y, button.into())
                 .map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }),
-        Commands::Text { target, text } => run_oneshot(&target, |s| {
+        Commands::Text { target, text } => run_oneshot(&target, true, |s| {
             s.send_text_unicode(&text).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }),
@@ -782,7 +768,7 @@ fn main() -> ExitCode {
             action,
             sys,
             hold_ms,
-        } => run_oneshot(&target, |s| {
+        } => run_oneshot(&target, true, |s| {
             let send = |down: bool| {
                 if sys {
                     s.send_sys_key(vk, down)
@@ -805,15 +791,15 @@ fn main() -> ExitCode {
             }
             Ok(json!({"ok": true}))
         }),
-        Commands::Wheel { target, delta } => run_oneshot(&target, |s| {
+        Commands::Wheel { target, delta } => run_oneshot(&target, true, |s| {
             s.send_wheel(delta).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }),
-        Commands::Hwheel { target, delta } => run_oneshot(&target, |s| {
+        Commands::Hwheel { target, delta } => run_oneshot(&target, true, |s| {
             s.send_hwheel(delta).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }),
-        Commands::Relative { target, dx, dy } => run_oneshot(&target, |s| {
+        Commands::Relative { target, dx, dy } => run_oneshot(&target, true, |s| {
             s.send_mouse_relative(dx, dy).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
         }),
@@ -827,32 +813,23 @@ fn main() -> ExitCode {
             ly,
             rx,
             ry,
-            disconnect,
-            reset,
             hold_ms,
-        } => run_oneshot(&target, |s| {
-            if disconnect {
-                s.set_gamepad_connected(user, false)
-                    .map_err(|e| e.to_string())?;
-            } else if reset {
-                s.reset_gamepad(user).map_err(|e| e.to_string())?;
-            } else {
-                s.send_gamepad_state(
-                    user,
-                    GamepadState {
-                        buttons,
-                        left_trigger: lt,
-                        right_trigger: rt,
-                        thumb_lx: lx,
-                        thumb_ly: ly,
-                        thumb_rx: rx,
-                        thumb_ry: ry,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                if hold_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(hold_ms));
-                }
+        } => run_oneshot(&target, false, |s| {
+            s.send_gamepad_state(
+                user,
+                GamepadState {
+                    buttons,
+                    left_trigger: lt,
+                    right_trigger: rt,
+                    thumb_lx: lx,
+                    thumb_ly: ly,
+                    thumb_rx: rx,
+                    thumb_ry: ry,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if hold_ms > 0 {
+                std::thread::sleep(Duration::from_millis(hold_ms));
             }
             Ok(json!({"ok": true}))
         }),
@@ -957,6 +934,32 @@ mod tests {
             _ => panic!("expected Gamepad"),
         }
 
+        // Contradictory/dead one-shot gamepad flags must remain removed (still supported in `session`).
+        assert!(
+            Cli::try_parse_from([
+                "virt-input-cli",
+                "gamepad",
+                "--pid",
+                "1234",
+                "--hwnd",
+                "0x10",
+                "--reset",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "virt-input-cli",
+                "gamepad",
+                "--pid",
+                "1234",
+                "--hwnd",
+                "0x10",
+                "--disconnect",
+            ])
+            .is_err()
+        );
+
         let key_cli = Cli::try_parse_from([
             "virt-input-cli",
             "key",
@@ -1059,5 +1062,99 @@ mod tests {
             (json!({"ok": true}), false)
         });
         assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn read_bounded_line_handles_exact_limit_crlf_and_eof_without_newline() {
+        // 1. Exact max_bytes including '\n' (max_bytes - 1 payload + '\n') is accepted.
+        // 2. Exact max_bytes payload + '\n' (max_bytes + 1 bytes total) returns TooLong WITHOUT
+        //    consuming the following valid line.
+        // 3. CRLF ("\r\n") and final line at EOF without trailing '\n' are both returned cleanly.
+        let max_bytes = 24usize;
+        let mut stream = Vec::new();
+        // 23 bytes payload + '\n' == 24 bytes (at limit)
+        stream.extend_from_slice(&[b'a'; 23]);
+        stream.push(b'\n');
+        // 24 bytes payload + '\n' == 25 bytes (1 over limit, ends with '\n')
+        stream.extend_from_slice(&[b'b'; 24]);
+        stream.push(b'\n');
+        // Immediately following CRLF command must NOT be discarded
+        stream.extend_from_slice(b"{\"cmd\":\"status\"}\r\n");
+        // Final command at EOF with no trailing '\n'
+        stream.extend_from_slice(b"{\"cmd\":\"quit\"}");
+
+        let mut reader = BufReader::new(io::Cursor::new(stream));
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, max_bytes).unwrap(),
+            ReadLineStatus::Line
+        );
+        assert_eq!(buf.len(), 24);
+        assert!(buf.ends_with(b"\n"));
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, max_bytes).unwrap(),
+            ReadLineStatus::TooLong
+        );
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, max_bytes).unwrap(),
+            ReadLineStatus::Line
+        );
+        assert_eq!(buf, b"{\"cmd\":\"status\"}\r\n");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, max_bytes).unwrap(),
+            ReadLineStatus::Line
+        );
+        assert_eq!(buf, b"{\"cmd\":\"quit\"}");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, max_bytes).unwrap(),
+            ReadLineStatus::Eof
+        );
+
+        // End-to-end through `run_session_loop`: exact-limit overflow (payload == max_bytes + '\n'),
+        // followed by CRLF status command and EOF-without-newline final command.
+        let mut loop_input = Vec::new();
+        loop_input.extend_from_slice(&[b'x'; 24]);
+        loop_input.push(b'\n');
+        loop_input.extend_from_slice(b"{\"cmd\":\"status\"}\r\n");
+        loop_input.extend_from_slice(b"{\"cmd\":\"release_all\"}");
+
+        let mut loop_reader = BufReader::new(io::Cursor::new(loop_input));
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let code = run_session_loop(&mut loop_reader, &mut out, max_bytes, |cmd| match cmd {
+            SessionCommand::Status => {
+                seen.push("status");
+                (json!({"ok": true, "kind": "status"}), false)
+            }
+            SessionCommand::ReleaseAll => {
+                seen.push("release_all");
+                (json!({"ok": true, "kind": "release_all"}), false)
+            }
+            other => panic!("unexpected command: {other:?}"),
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(seen, vec!["status", "release_all"]);
+
+        let replies: Vec<Value> = String::from_utf8(out)
+            .expect("utf8 output")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json reply"))
+            .collect();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["ok"], Value::Bool(false));
+        assert!(
+            replies[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("line_too_long")
+        );
+        assert_eq!(replies[1]["kind"], Value::String("status".to_string()));
+        assert_eq!(replies[2]["kind"], Value::String("release_all".to_string()));
     }
 }
