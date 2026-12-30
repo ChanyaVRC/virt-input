@@ -230,6 +230,13 @@ pub extern "C" fn virt_input_default_attach_options(pid: u32, hwnd: u64) -> Virt
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virt_input_last_error(buf: *mut c_char, buf_len: usize) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
+        if !buf.is_null() && buf_len > 0 {
+            // SAFETY: Caller guarantees `buf` is writable for `buf_len > 0` bytes; writing a
+            // leading NUL ensures a valid empty C string even if TLS access or borrow fails.
+            unsafe {
+                *buf = 0;
+            }
+        }
         LAST_ERROR
             .try_with(|slot| {
                 let Ok(msg) = slot.try_borrow() else {
@@ -352,6 +359,31 @@ pub unsafe extern "C" fn virt_input_detach(handle: *mut VirtInputHandle) -> i32 
     })
 }
 
+/// Validates `out_status` for nullity and `struct_size` without requiring `VirtInputCStatus`
+/// alignment before the size check passes.
+///
+/// # Safety
+/// If `out_status` is non-null, at least the leading `struct_size` (`u32`, 4 bytes) must be
+/// readable.
+unsafe fn validate_status_out_ptr(out_status: *mut VirtInputCStatus) -> Result<u32, (i32, String)> {
+    if out_status.is_null() {
+        return Err((VIRT_INPUT_ERR_NULL_ARG, "out_status is null".to_string()));
+    }
+    // SAFETY: `out_status` was null-checked and caller guarantees at least the leading
+    // `struct_size` (`u32`) field is readable before full struct-size validation.
+    let caller_size = unsafe { std::ptr::addr_of!((*out_status).struct_size).read_unaligned() };
+    let expected_size = std::mem::size_of::<VirtInputCStatus>() as u32;
+    if caller_size != expected_size {
+        return Err((
+            VIRT_INPUT_ERR_INVALID_ARG,
+            format!(
+                "VirtInputCStatus.struct_size mismatch: got {caller_size}, expected {expected_size}"
+            ),
+        ));
+    }
+    Ok(expected_size)
+}
+
 /// Reads live status telemetry into `*out_status`.
 ///
 /// # Safety
@@ -365,20 +397,8 @@ pub unsafe extern "C" fn virt_input_get_status(
     guard_ffi(|| {
         // SAFETY: Forwarded from FFI contract.
         let session = unsafe { borrow_handle(handle)? };
-        if out_status.is_null() {
-            return Err((VIRT_INPUT_ERR_NULL_ARG, "out_status is null".to_string()));
-        }
-        // SAFETY: `out_status` was null-checked and caller guarantees it is initialized/writable.
-        let caller_size = unsafe { (*out_status).struct_size };
-        let expected_size = std::mem::size_of::<VirtInputCStatus>() as u32;
-        if caller_size != expected_size {
-            return Err((
-                VIRT_INPUT_ERR_INVALID_ARG,
-                format!(
-                    "VirtInputCStatus.struct_size mismatch: got {caller_size}, expected {expected_size}"
-                ),
-            ));
-        }
+        // SAFETY: Forwarded from FFI contract.
+        let expected_size = unsafe { validate_status_out_ptr(out_status)? };
 
         let st = session.status();
         let c_status = VirtInputCStatus {
@@ -1010,5 +1030,58 @@ mod tests {
             18
         );
         assert_eq!(buf2[0], 0);
+
+        // If TLS slot borrow fails (or TLS is unavailable during thread teardown),
+        // `virt_input_last_error` still NUL-terminates the caller's buffer.
+        let mut dirty = [0xAAu8; 8];
+        let borrowed_len = LAST_ERROR.with(|slot| {
+            let _guard = slot.borrow_mut();
+            // SAFETY: `dirty` is valid for 8 writable bytes.
+            unsafe { virt_input_last_error(dirty.as_mut_ptr().cast(), dirty.len()) }
+        });
+        assert_eq!(borrowed_len, 0);
+        assert_eq!(dirty[0], 0);
+    }
+
+    #[test]
+    fn get_status_validation_rejects_null_and_unaligned_undersized_buffer() {
+        // Null handle returns VIRT_INPUT_ERR_NULL_ARG.
+        // SAFETY: Testing explicit null-argument handling.
+        assert_eq!(
+            unsafe { virt_input_get_status(std::ptr::null_mut(), std::ptr::null_mut()) },
+            VIRT_INPUT_ERR_NULL_ARG
+        );
+
+        // Null `out_status` returns VIRT_INPUT_ERR_NULL_ARG.
+        // SAFETY: Null pointer is explicitly handled by `validate_status_out_ptr`.
+        let null_err = unsafe { validate_status_out_ptr(std::ptr::null_mut()) }.unwrap_err();
+        assert_eq!(null_err.0, VIRT_INPUT_ERR_NULL_ARG);
+        assert!(null_err.1.contains("out_status is null"));
+
+        // Guaranteed 1-byte-aligned (odd address) 4-byte undersized buffer must be rejected via
+        // unaligned `struct_size` read without misaligned-pointer UB or reading past byte 4.
+        #[repr(align(8))]
+        struct Aligned8([u8; 8]);
+        let mut backing = Aligned8([0; 8]);
+        backing.0[1..5].copy_from_slice(&4u32.to_ne_bytes());
+        #[allow(clippy::cast_ptr_alignment)]
+        let small_ptr = backing.0[1..5].as_mut_ptr().cast::<VirtInputCStatus>();
+        assert_ne!((small_ptr as usize) & 1, 0);
+        // SAFETY: Leading 4 bytes (`struct_size`) are initialized; `validate_status_out_ptr`
+        // performs an unaligned 4-byte read and rejects before touching remaining fields.
+        let small_err = unsafe { validate_status_out_ptr(small_ptr) }.unwrap_err();
+        assert_eq!(small_err.0, VIRT_INPUT_ERR_INVALID_ARG);
+        assert!(small_err.1.contains("struct_size mismatch"));
+
+        // Properly sized struct passes validation.
+        let mut ok_status = VirtInputCStatus {
+            struct_size: size_of::<VirtInputCStatus>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Valid initialized `VirtInputCStatus`.
+        assert_eq!(
+            unsafe { validate_status_out_ptr(&mut ok_status) }.unwrap(),
+            size_of::<VirtInputCStatus>() as u32
+        );
     }
 }

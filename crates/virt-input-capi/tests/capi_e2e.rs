@@ -116,6 +116,29 @@ fn capi_real_process_e2e_attach_text_click_gamepad_and_error_guards() {
     );
     assert!(read_last_error().contains("invalid XInput controller user_index"));
 
+    // Status pointer error guards: null `out_status` and 1-byte-aligned undersized `[u8; 4]`.
+    // SAFETY: Valid handle; testing explicit null `out_status` rejection.
+    assert_eq!(
+        unsafe { virt_input_get_status(handle, std::ptr::null_mut()) },
+        VIRT_INPUT_ERR_NULL_ARG
+    );
+    assert!(read_last_error().contains("out_status is null"));
+
+    #[repr(align(8))]
+    struct Aligned8([u8; 8]);
+    let mut backing = Aligned8([0; 8]);
+    backing.0[1..5].copy_from_slice(&4u32.to_ne_bytes());
+    #[allow(clippy::cast_ptr_alignment)]
+    let small_status_ptr = backing.0[1..5].as_mut_ptr().cast::<VirtInputCStatus>();
+    assert_ne!((small_status_ptr as usize) & 1, 0);
+    // SAFETY: Valid handle; leading 4 bytes of `small_status_ptr` hold `struct_size = 4`, which
+    // `virt_input_get_status` reads unaligned and rejects with `VIRT_INPUT_ERR_INVALID_ARG`.
+    assert_eq!(
+        unsafe { virt_input_get_status(handle, small_status_ptr) },
+        VIRT_INPUT_ERR_INVALID_ARG
+    );
+    assert!(read_last_error().contains("struct_size mismatch"));
+
     // 4. Load XInput inside target, wait for HOOK_MASK_XINPUT, test state + vibration via C-ABI
     target.send("LOAD_XINPUT");
 
