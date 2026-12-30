@@ -776,4 +776,259 @@ mod tests {
         shm.disconnect_all_gamepads();
         assert_eq!(shm.read_gamepad_state(3), None);
     }
+
+    #[test]
+    fn bitmask_constants_have_distinct_expected_abi_positions() {
+        assert_eq!(SHM_FLAG_SPOOF_WINDOW_VISIBILITY, 1);
+        assert_eq!(SHM_FLAG_ROUTE_CHILD_WINDOWS, 2);
+
+        let masks: [(u32, u32); 24] = [
+            (HOOK_MASK_GET_FOREGROUND, 0),
+            (HOOK_MASK_GET_ACTIVE, 1),
+            (HOOK_MASK_GET_FOCUS, 2),
+            (HOOK_MASK_GET_CURSOR_POS, 3),
+            (HOOK_MASK_GET_PHYS_CURSOR_POS, 4),
+            (HOOK_MASK_SET_CURSOR_POS, 5),
+            (HOOK_MASK_CLIP_CURSOR, 6),
+            (HOOK_MASK_GET_CLIP_CURSOR, 7),
+            (HOOK_MASK_GET_ASYNC_KEY_STATE, 8),
+            (HOOK_MASK_GET_KEY_STATE, 9),
+            (HOOK_MASK_GET_KEYBOARD_STATE, 10),
+            (HOOK_MASK_GET_RAW_INPUT_DATA, 11),
+            (HOOK_MASK_WINDOW_FROM_POINT, 12),
+            (HOOK_MASK_TRACK_MOUSE_EVENT, 13),
+            (HOOK_MASK_SET_CAPTURE, 14),
+            (HOOK_MASK_GET_CAPTURE, 15),
+            (HOOK_MASK_RELEASE_CAPTURE, 16),
+            (HOOK_MASK_WASAPI_AUDIO_TAP, 17),
+            (HOOK_MASK_GET_MESSAGE_POS, 18),
+            (HOOK_MASK_GET_RAW_INPUT_BUFFER, 19),
+            (HOOK_MASK_IS_WINDOW_VISIBLE, 20),
+            (HOOK_MASK_IS_ICONIC, 21),
+            (HOOK_MASK_XINPUT, 22),
+            (HOOK_MASK_DINPUT, 23),
+        ];
+        let mut union = 0u32;
+        for (mask, bit) in masks {
+            assert_eq!(mask, 1u32.checked_shl(bit).expect("valid bit"));
+            assert_eq!(union & mask, 0, "duplicate hook mask bit {bit}");
+            union |= mask;
+        }
+        assert_eq!(union, (1u32 << 24) - 1);
+    }
+
+    #[test]
+    fn shared_state_and_audio_validation_reject_invalid_magic_or_version() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        assert!(!shm.is_valid());
+        shm.magic.store(SHM_MAGIC, Ordering::Release);
+        assert!(!shm.is_valid());
+        shm.magic.store(0, Ordering::Release);
+        shm.version.store(SHM_VERSION, Ordering::Release);
+        assert!(!shm.is_valid());
+        shm.magic.store(SHM_MAGIC, Ordering::Release);
+        assert!(shm.is_valid());
+
+        let mut aud_mem = MaybeUninit::<AudioTapSharedState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let aud = unsafe { aud_mem.assume_init_mut() };
+        assert!(!aud.is_valid());
+        aud.magic.store(AUDIO_SHM_MAGIC, Ordering::Release);
+        assert!(!aud.is_valid());
+        aud.magic.store(0, Ordering::Release);
+        aud.version.store(AUDIO_SHM_VERSION, Ordering::Release);
+        assert!(!aud.is_valid());
+
+        // Disabled audio tap must never mute local speakers even if requested
+        aud.init_fresh(false, true, 5000);
+        assert!(aud.is_valid());
+        assert_eq!(aud.enabled.load(Ordering::Acquire), 0);
+        assert_eq!(aud.mute_local_speaker.load(Ordering::Acquire), 0);
+        assert_eq!(aud.kaud_port.load(Ordering::Acquire), 5000);
+
+        // Port 0 falls back to KAUD_DEFAULT_PORT in configure()
+        aud.configure(true, true, 0);
+        assert_eq!(aud.enabled.load(Ordering::Acquire), 1);
+        assert_eq!(aud.mute_local_speaker.load(Ordering::Acquire), 1);
+        assert_eq!(
+            aud.kaud_port.load(Ordering::Acquire),
+            u32::from(KAUD_DEFAULT_PORT)
+        );
+    }
+
+    #[test]
+    fn key_state_toggle_modifier_aliasing_and_bounds_behave_per_win32_semantics() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        // Out-of-bounds VKs are safe no-ops / zero
+        shm.set_key_down(256, true);
+        assert_eq!(shm.read_key_state(-1), 0);
+        assert_eq!(shm.read_key_state(256), 0);
+        assert!(!shm.consume_key_latched(-1));
+        assert!(!shm.consume_key_latched(256));
+
+        // Down/up toggles bit 0x01 on each down edge while preserving toggle across release
+        assert_eq!(shm.read_key_state(0x41), 0x00);
+        shm.set_key_down(0x41, true);
+        assert_eq!(shm.read_key_state(0x41), 0x81);
+        shm.set_key_down(0x41, false);
+        assert_eq!(shm.read_key_state(0x41), 0x01);
+        shm.set_key_down(0x41, true);
+        assert_eq!(shm.read_key_state(0x41), 0x80);
+        shm.set_key_down(0x41, false);
+        assert_eq!(shm.read_key_state(0x41), 0x00);
+
+        // Full bidirectional L/R modifier aliasing for Shift, Ctrl, and Alt
+        for (generic, left, right) in [
+            (0x10i32, 0xA0i32, 0xA1i32),
+            (0x11, 0xA2, 0xA3),
+            (0x12, 0xA4, 0xA5),
+        ] {
+            shm.clear_all_keys();
+            // Generic down -> visible on L and R, latches both L and R via alias
+            shm.set_key_down(generic as usize, true);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0x80);
+            assert!(shm.consume_key_latched(left));
+            assert!(!shm.consume_key_latched(right));
+
+            shm.clear_all_keys();
+            // Left down only -> visible on generic, NOT on right
+            shm.set_key_down(left as usize, true);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0);
+            assert!(shm.consume_key_latched(generic));
+            assert!(!shm.consume_key_latched(generic));
+
+            // Right down only -> visible on generic, NOT on left
+            shm.clear_all_keys();
+            shm.set_key_down(right as usize, true);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0);
+            assert!(shm.consume_key_latched(generic));
+            assert!(!shm.consume_key_latched(generic));
+
+            // Both L and R down simultaneously -> generic must still see 0x80 (catches | -> ^)
+            shm.clear_all_keys();
+            shm.set_key_down(left as usize, true);
+            shm.set_key_down(right as usize, true);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            // Both direct generic and left down -> read_key_state still 0x80 (catches direct | mapped -> ^)
+            shm.set_key_down(generic as usize, true);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+        }
+    }
+
+    #[test]
+    fn ring_buffer_handles_full_capacity_and_wraparound_and_hwnd_roundtrip() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        // Fill ring completely (128 slots); 129th push must fail
+        for i in 0..EVENT_RING_CAP {
+            let evt = VirtInputEvent::new(EVT_KEY_DOWN, i as i32, (i * 3) as i32, 0);
+            assert!(shm.push_event(evt), "push {i} failed");
+        }
+        assert!(!shm.push_event(VirtInputEvent::new(EVT_KEY_DOWN, 999, 0, 0)));
+
+        // Drain half and push again to exercise wrap-around across all bit positions
+        for i in 0..(EVENT_RING_CAP / 2) {
+            let popped = shm.pop_event().expect("expected event");
+            assert_eq!(popped.arg0, i as i32);
+            assert_eq!(popped.arg1, (i * 3) as i32);
+        }
+        for i in EVENT_RING_CAP..(EVENT_RING_CAP + EVENT_RING_CAP / 2) {
+            let evt = VirtInputEvent::new(EVT_KEY_UP, i as i32, (i * 5) as i32, 1);
+            assert!(shm.push_event(evt), "wrap push {i} failed");
+        }
+        for i in (EVENT_RING_CAP / 2)..(EVENT_RING_CAP + EVENT_RING_CAP / 2) {
+            let popped = shm.pop_event().expect("expected wrapped event");
+            assert_eq!(popped.arg0, i as i32);
+        }
+        assert_eq!(shm.pop_event(), None);
+
+        // HWND conversion round-trips cleanly
+        for hwnd in [0isize, 1, 0x001A_04B2, -1isize] {
+            let raw = hwnd_to_u64(hwnd);
+            assert_eq!(raw, hwnd as usize as u64);
+            assert_eq!(u64_to_hwnd(raw), hwnd);
+        }
+    }
+
+    #[test]
+    fn gamepad_packet_numbers_disconnect_cleanup_and_vibration_seq_are_exact() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        // Connecting slot 1 directly starts packet_number at 1 with neutral state
+        shm.set_gamepad_connected(1, true);
+        let (p1, st1) = shm.read_gamepad_state(1).expect("slot 1 connected");
+        assert_eq!(p1, 1);
+        assert_eq!(st1, GamepadState::neutral());
+
+        // Writing state bumps packet_number to 2 and preserves exact values
+        let active = GamepadState {
+            buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_X,
+            left_trigger: 120,
+            right_trigger: 240,
+            thumb_lx: 1234,
+            thumb_ly: -5678,
+            thumb_rx: 9012,
+            thumb_ry: -3456,
+        };
+        shm.set_gamepad_state(1, active);
+        let (p2, st2) = shm.read_gamepad_state(1).expect("slot 1 active");
+        assert_eq!(p2, 2);
+        assert_eq!(st2, active);
+
+        // Resetting slot 1 bumps packet_number to 3 and keeps it connected
+        shm.reset_gamepad(1);
+        let (p3, st3) = shm.read_gamepad_state(1).expect("slot 1 reset");
+        assert_eq!(p3, 3);
+        assert_eq!(st3, GamepadState::neutral());
+
+        // Resetting a disconnected slot (slot 2) must NOT connect it
+        shm.reset_gamepad(2);
+        assert!(!shm.is_gamepad_connected(2));
+        assert_eq!(shm.read_gamepad_state(2), None);
+
+        // Re-confirming connected=true must NOT wipe active gamepad inputs
+        shm.set_gamepad_state(1, active);
+        let (p4, _) = shm.read_gamepad_state(1).expect("slot 1 before reconnect");
+        assert_eq!(p4, 4);
+        shm.set_gamepad_connected(1, true);
+        let (p5, st5) = shm.read_gamepad_state(1).expect("slot 1 still active");
+        assert_eq!(p5, 5);
+        assert_eq!(st5, active);
+
+        // Disconnecting slot 1 clears word0/word1 so reconnecting returns neutral state
+        shm.set_gamepad_connected(1, false);
+        assert_eq!(shm.read_gamepad_state(1), None);
+        shm.set_gamepad_connected(1, true);
+        let (p7, st7) = shm.read_gamepad_state(1).expect("slot 1 reconnected");
+        assert_eq!(p7, 7);
+        assert_eq!(st7, GamepadState::neutral());
+
+        // Vibration sequence increments monotonically on consecutive writes
+        shm.write_gamepad_vibration(1, 1000, 2000);
+        let v1 = shm.read_gamepad_vibration(1);
+        assert_eq!(v1.left_motor_speed, 1000);
+        assert_eq!(v1.right_motor_speed, 2000);
+        assert_eq!(v1.seq, 1);
+
+        shm.write_gamepad_vibration(1, 3000, 4000);
+        let v2 = shm.read_gamepad_vibration(1);
+        assert_eq!(v2.left_motor_speed, 3000);
+        assert_eq!(v2.right_motor_speed, 4000);
+        assert_eq!(v2.seq, 2);
+    }
 }
