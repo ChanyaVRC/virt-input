@@ -395,7 +395,11 @@ impl SharedVirtInputState {
     }
 
     /// Consumes the edge-trigger latch bit for `vk` (Win32 `GetAsyncKeyState` LSB `0x0001`
-    /// semantics: returns `true` at most once per key press), including L/R modifier aliasing.
+    /// semantics: returns `true` at most once per key press).
+    ///
+    /// Acts as the single modifier-aliasing layer: writers record only the exact pressed VK
+    /// (never mirroring L/R back onto generic `VK_SHIFT`/`VK_CONTROL`/`VK_MENU`), while readers
+    /// alias generic <-> L/R here so pressing `VK_LSHIFT` never lights up or latches `VK_RSHIFT`.
     pub fn consume_key_latched(&self, vk: i32) -> bool {
         if !(0..256).contains(&vk) {
             return false;
@@ -1115,5 +1119,69 @@ mod tests {
         }
         writer.join().expect("writer thread panicked");
         assert!(reads >= 100);
+    }
+
+    #[test]
+    fn modifier_aliasing_single_layer_matrix() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        for (generic, left, right) in [
+            (0x10i32, 0xA0i32, 0xA1i32), // Shift
+            (0x11, 0xA2, 0xA3),          // Control
+            (0x12, 0xA4, 0xA5),          // Alt (Menu)
+        ] {
+            // 1. Left only: lights up left + generic, never right; right does not steal latch
+            shm.clear_all_keys();
+            shm.set_key_down(left as usize, true);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(right), 0);
+            assert!(!shm.consume_key_latched(right));
+            assert!(shm.consume_key_latched(left));
+            assert!(!shm.consume_key_latched(generic));
+
+            // 2. Right only: lights up right + generic, never left; left does not steal latch
+            shm.clear_all_keys();
+            shm.set_key_down(right as usize, true);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(left), 0);
+            assert!(!shm.consume_key_latched(left));
+            assert!(shm.consume_key_latched(generic));
+            assert!(!shm.consume_key_latched(right));
+
+            // 3. Hold both L+R, drain latches, release L -> R and generic stay down, zero false latch
+            shm.clear_all_keys();
+            shm.set_key_down(left as usize, true);
+            shm.set_key_down(right as usize, true);
+            assert!(shm.consume_key_latched(generic));
+            assert!(!shm.consume_key_latched(left));
+            assert!(!shm.consume_key_latched(right));
+
+            shm.set_key_down(left as usize, false);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert!(!shm.consume_key_latched(generic));
+            assert!(!shm.consume_key_latched(left));
+            assert!(!shm.consume_key_latched(right));
+
+            shm.set_key_down(right as usize, false);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0);
+
+            // 4. Generic written directly lights up generic, left, and right
+            shm.clear_all_keys();
+            shm.set_key_down(generic as usize, true);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0x80);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0x80);
+            shm.set_key_down(generic as usize, false);
+            assert_eq!(shm.read_key_state(generic) & 0x80, 0);
+            assert_eq!(shm.read_key_state(left) & 0x80, 0);
+            assert_eq!(shm.read_key_state(right) & 0x80, 0);
+        }
     }
 }
