@@ -1158,6 +1158,199 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_seqlock_multi_writer_prevents_torn_reads_and_resurrection() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let shm = Arc::new({
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where all-zero is valid.
+            let s = unsafe { mem.assume_init_mut() };
+            s.init_fresh(0x1234, 0, 0);
+            // SAFETY: Same reason; move initialized SharedVirtInputState out.
+            unsafe { mem.assume_init() }
+        });
+
+        let state_a = GamepadState {
+            buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_LEFT_SHOULDER,
+            left_trigger: 17,
+            right_trigger: 34,
+            thumb_lx: 12_345,
+            thumb_ly: -23_456,
+            thumb_rx: 21_111,
+            thumb_ry: -31_111,
+        };
+        let state_b = GamepadState {
+            buttons: GAMEPAD_BTN_B | GAMEPAD_BTN_RIGHT_SHOULDER,
+            left_trigger: 210,
+            right_trigger: 245,
+            thumb_lx: -12_345,
+            thumb_ly: 23_456,
+            thumb_rx: -21_111,
+            thumb_ry: 31_111,
+        };
+        let neutral = GamepadState::neutral();
+
+        shm.set_gamepad_state(0, state_a);
+
+        let writer_a_done = Arc::new(AtomicBool::new(false));
+        let stop_writer_b = Arc::new(AtomicBool::new(false));
+
+        // Writer A streams active gamepad state & connected refreshes on slot 0.
+        let wa_shm = Arc::clone(&shm);
+        let wa_done = Arc::clone(&writer_a_done);
+        let writer_a = std::thread::spawn(move || {
+            for i in 0..30_000u32 {
+                wa_shm.set_gamepad_state(0, if i & 1 == 0 { state_a } else { state_b });
+                if (i & 63) == 0 {
+                    wa_shm.set_gamepad_connected(0, true);
+                }
+            }
+            wa_done.store(true, Ordering::Release);
+        });
+
+        // Writer B concurrently hammers neutral resets (simulating DLL EVT_RELEASE_ALL).
+        let wb_shm = Arc::clone(&shm);
+        let wb_stop = Arc::clone(&stop_writer_b);
+        let writer_b = std::thread::spawn(move || {
+            while !wb_stop.load(Ordering::Acquire) {
+                wb_shm.reset_all_gamepads_neutral();
+            }
+        });
+
+        // Phase 1: Reader verifies zero torn frames & monotonic packet_number under 2 writers.
+        let mut prev_pkt = 0u32;
+        let mut prev_state: Option<GamepadState> = None;
+        let mut valid_reads = 0u32;
+        while !writer_a_done.load(Ordering::Acquire) || valid_reads < 200 {
+            assert!(
+                shm.is_gamepad_connected(0),
+                "slot 0 must stay connected during active multi-writer contention"
+            );
+            if let Some((pkt, st)) = shm.read_gamepad_state(0) {
+                assert!(
+                    st == state_a || st == state_b || st == neutral,
+                    "torn gamepad frame under 2-writer contention: {st:?}"
+                );
+                assert!(
+                    pkt >= prev_pkt,
+                    "packet_number went backwards: {pkt} < {prev_pkt}"
+                );
+                if let Some(last) = prev_state
+                    && st != last
+                {
+                    assert!(
+                        pkt > prev_pkt,
+                        "state changed without packet_number bump: {pkt} == {prev_pkt}"
+                    );
+                }
+                prev_pkt = pkt;
+                prev_state = Some(st);
+                valid_reads += 1;
+            }
+        }
+        writer_a.join().expect("writer A panicked");
+        assert!(valid_reads >= 200);
+
+        // Phase 2: Repeatedly race disconnect_all_gamepads() against Writer B's continuous
+        // reset_all_gamepads_neutral() and verify zero resurrection after every disconnect.
+        for cycle in 0..250u32 {
+            shm.set_gamepad_state(0, state_a);
+            shm.set_gamepad_state(3, state_b);
+            for _ in 0..(cycle & 7) {
+                core::hint::spin_loop();
+            }
+            if (cycle & 15) == 0 {
+                std::thread::yield_now();
+            }
+            shm.disconnect_all_gamepads();
+            for _ in 0..64 {
+                assert!(
+                    !shm.is_gamepad_connected(0) && !shm.is_gamepad_connected(3),
+                    "disconnected controller resurrected on cycle {cycle}"
+                );
+                assert_eq!(shm.read_gamepad_state(0), None);
+                assert_eq!(shm.read_gamepad_state(3), None);
+            }
+        }
+
+        stop_writer_b.store(true, Ordering::Release);
+        writer_b.join().expect("writer B panicked");
+
+        for idx in 0..XUSER_MAX_COUNT {
+            assert!(!shm.is_gamepad_connected(idx));
+            assert_eq!(shm.read_gamepad_state(idx), None);
+            assert_eq!(
+                shm.ext_reserved[(idx as usize) * 4].load(Ordering::Acquire) & 1,
+                0,
+                "slot {idx} header left odd"
+            );
+        }
+    }
+
+    #[test]
+    fn gamepad_seqlock_recovers_from_stale_odd_header_without_deadlock() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        let state_a = GamepadState {
+            buttons: GAMEPAD_BTN_A,
+            left_trigger: 10,
+            right_trigger: 20,
+            thumb_lx: 1000,
+            thumb_ly: 2000,
+            thumb_rx: 3000,
+            thumb_ry: 4000,
+        };
+        let state_b = GamepadState {
+            buttons: GAMEPAD_BTN_Y | GAMEPAD_BTN_START,
+            left_trigger: 99,
+            right_trigger: 199,
+            thumb_lx: -5000,
+            thumb_ly: 6000,
+            thumb_rx: -7000,
+            thumb_ry: 8000,
+        };
+
+        // 1. Stale odd header recovered by set_gamepad_state publishes clean state_b.
+        shm.set_gamepad_state(0, state_a);
+        let prev = shm.ext_reserved[0].load(Ordering::Acquire);
+        shm.ext_reserved[0].store(prev | 1, Ordering::Release);
+        shm.ext_reserved[1].store(0xDEAD_BEEF_CAFE_BABE, Ordering::Relaxed);
+        shm.ext_reserved[2].store(0x1234_5678, Ordering::Relaxed);
+
+        shm.set_gamepad_state(0, state_b);
+        assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
+        let (pkt, st) = shm.read_gamepad_state(0).expect("recovered slot 0");
+        assert!(pkt > 1);
+        assert_eq!(st, state_b);
+
+        // 2. Stale odd header recovered by set_gamepad_connected(true) zeroes torn words.
+        let prev = shm.ext_reserved[0].load(Ordering::Acquire);
+        shm.ext_reserved[0].store(prev | 1, Ordering::Release);
+        shm.ext_reserved[1].store(0xDEAD_BEEF_CAFE_BABE, Ordering::Relaxed);
+        shm.ext_reserved[2].store(0x1234_5678, Ordering::Relaxed);
+
+        shm.set_gamepad_connected(0, true);
+        assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
+        let (pkt2, st2) = shm.read_gamepad_state(0).expect("recovered neutral slot 0");
+        assert!(pkt2 > pkt);
+        assert_eq!(st2, GamepadState::neutral());
+
+        // 3. Stale odd header recovered by disconnect_all_gamepads clears slot cleanly.
+        let prev = shm.ext_reserved[0].load(Ordering::Acquire);
+        shm.ext_reserved[0].store(prev | 1, Ordering::Release);
+        shm.disconnect_all_gamepads();
+        assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
+        assert!(!shm.is_gamepad_connected(0));
+        assert_eq!(shm.read_gamepad_state(0), None);
+    }
+
+    #[test]
     fn modifier_aliasing_single_layer_matrix() {
         let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
         // SAFETY: All fields are atomics where all-zero is valid.
