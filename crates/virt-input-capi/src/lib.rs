@@ -45,14 +45,18 @@ thread_local! {
 }
 
 fn set_last_error(msg: impl Into<String>) {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = msg.into();
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            *s = msg.into();
+        }
     });
 }
 
 fn clear_last_error() {
-    LAST_ERROR.with(|slot| {
-        slot.borrow_mut().clear();
+    let _ = LAST_ERROR.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            s.clear();
+        }
     });
 }
 
@@ -226,25 +230,36 @@ pub extern "C" fn virt_input_default_attach_options(pid: u32, hwnd: u64) -> Virt
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virt_input_last_error(buf: *mut c_char, buf_len: usize) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
-        LAST_ERROR.with(|slot| {
-            let msg = slot.borrow();
-            let bytes = msg.as_bytes();
-            if !buf.is_null() && buf_len > 0 {
-                let copy_len = bytes.len().min(buf_len - 1);
-                if copy_len > 0 {
-                    // SAFETY: Caller guarantees `buf` is writable for `buf_len` bytes and
-                    // `copy_len < buf_len`. Source is thread-local heap memory, non-overlapping.
+        LAST_ERROR
+            .try_with(|slot| {
+                let Ok(msg) = slot.try_borrow() else {
+                    return 0;
+                };
+                let bytes = msg.as_bytes();
+                if !buf.is_null() && buf_len > 0 {
+                    let mut copy_len = bytes.len().min(buf_len - 1);
+                    while copy_len > 0 && !msg.is_char_boundary(copy_len) {
+                        copy_len -= 1;
+                    }
+                    if copy_len > 0 {
+                        // SAFETY: Caller guarantees `buf` is writable for `buf_len` bytes and
+                        // `copy_len < buf_len`. Source is thread-local heap memory, non-overlapping.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                buf.cast::<u8>(),
+                                copy_len,
+                            );
+                        }
+                    }
+                    // SAFETY: `copy_len <= buf_len - 1`, so offset `copy_len` is within `buf`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copy_len);
+                        *buf.add(copy_len) = 0;
                     }
                 }
-                // SAFETY: `copy_len <= buf_len - 1`, so offset `copy_len` is within `buf`.
-                unsafe {
-                    *buf.add(copy_len) = 0;
-                }
-            }
-            bytes.len()
-        })
+                bytes.len()
+            })
+            .unwrap_or(0)
     }))
     .unwrap_or(0)
 }
@@ -271,18 +286,21 @@ pub unsafe extern "C" fn virt_input_attach(
         unsafe {
             *out_handle = std::ptr::null_mut();
         }
-        // SAFETY: `opts` was null-checked and caller guarantees it points to initialized memory.
-        let o = unsafe { *opts };
+        // SAFETY: `opts` was null-checked and caller guarantees at least the leading `struct_size`
+        // field (`u32`) is initialized before full struct size validation.
+        let caller_size = unsafe { std::ptr::addr_of!((*opts).struct_size).read_unaligned() };
         let expected_size = std::mem::size_of::<VirtInputAttachOptions>() as u32;
-        if o.struct_size != expected_size {
+        if caller_size != expected_size {
             return Err((
                 VIRT_INPUT_ERR_INVALID_ARG,
                 format!(
-                    "VirtInputAttachOptions.struct_size mismatch: got {}, expected {}",
-                    o.struct_size, expected_size
+                    "VirtInputAttachOptions.struct_size mismatch: got {caller_size}, expected {expected_size}"
                 ),
             ));
         }
+        // SAFETY: `opts` was null-checked and `struct_size == size_of::<VirtInputAttachOptions>()`,
+        // so the full `VirtInputAttachOptions` struct is valid to read.
+        let o = unsafe { *opts };
 
         let mut cfg = AttachConfig::new(o.pid, o.hwnd as isize);
         cfg.guard_policy = decode_policy(o.guard_policy)?;
@@ -371,7 +389,7 @@ pub unsafe extern "C" fn virt_input_get_status(
             _pad0: 0,
             pid: st.pid.unwrap_or(0),
             dll_arch_bits: st.dll_arch_bits,
-            hwnd: st.hwnd.unwrap_or(0) as u64,
+            hwnd: st.hwnd.unwrap_or(0) as usize as u64,
             hooks_installed_mask: st.hooks_installed_mask,
             _pad1: 0,
             events_sent: st.events_sent,
@@ -573,6 +591,45 @@ pub unsafe extern "C" fn virt_input_send_sys_key(
     })
 }
 
+/// Decodes an FFI UTF-8 text pointer and byte length (or [`VIRT_INPUT_NUL_TERMINATED`]).
+///
+/// # Safety
+/// If `text_utf8` is non-null, it must point to a NUL-terminated string when
+/// `text_len == VIRT_INPUT_NUL_TERMINATED`, or be valid for reading `text_len` bytes otherwise.
+unsafe fn decode_text_utf8<'a>(
+    text_utf8: *const c_char,
+    text_len: usize,
+) -> Result<&'a str, (i32, String)> {
+    if text_utf8.is_null() {
+        return Err((VIRT_INPUT_ERR_NULL_ARG, "text_utf8 is null".to_string()));
+    }
+    if text_len == VIRT_INPUT_NUL_TERMINATED {
+        // SAFETY: Caller passed VIRT_INPUT_NUL_TERMINATED, guaranteeing a NUL-terminated string.
+        let cstr = unsafe { CStr::from_ptr(text_utf8) };
+        cstr.to_str().map_err(|e| {
+            (
+                VIRT_INPUT_ERR_INVALID_UTF8,
+                format!("text_utf8 is not valid UTF-8: {e}"),
+            )
+        })
+    } else if text_len > isize::MAX as usize {
+        Err((
+            VIRT_INPUT_ERR_INVALID_ARG,
+            format!("text_len exceeds isize::MAX: {text_len}"),
+        ))
+    } else {
+        // SAFETY: Caller guarantees `text_utf8` is valid for reading `text_len` bytes, and
+        // `text_len <= isize::MAX as usize` was checked above.
+        let bytes = unsafe { std::slice::from_raw_parts(text_utf8.cast::<u8>(), text_len) };
+        std::str::from_utf8(bytes).map_err(|e| {
+            (
+                VIRT_INPUT_ERR_INVALID_UTF8,
+                format!("text_utf8 is not valid UTF-8: {e}"),
+            )
+        })
+    }
+}
+
 /// Sends UTF-8 Unicode text to the target process.
 ///
 /// Pass `text_len = VIRT_INPUT_NUL_TERMINATED` (`usize::MAX`) for a NUL-terminated C string,
@@ -590,28 +647,8 @@ pub unsafe extern "C" fn virt_input_send_text_utf8(
     guard_ffi(|| {
         // SAFETY: Forwarded from FFI contract.
         let session = unsafe { borrow_handle(handle)? };
-        if text_utf8.is_null() {
-            return Err((VIRT_INPUT_ERR_NULL_ARG, "text_utf8 is null".to_string()));
-        }
-        let text = if text_len == VIRT_INPUT_NUL_TERMINATED {
-            // SAFETY: Caller passed VIRT_INPUT_NUL_TERMINATED, guaranteeing a NUL-terminated string.
-            let cstr = unsafe { CStr::from_ptr(text_utf8) };
-            cstr.to_str().map_err(|e| {
-                (
-                    VIRT_INPUT_ERR_INVALID_UTF8,
-                    format!("text_utf8 is not valid UTF-8: {e}"),
-                )
-            })?
-        } else {
-            // SAFETY: Caller guarantees `text_utf8` is valid for reading `text_len` bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(text_utf8.cast::<u8>(), text_len) };
-            std::str::from_utf8(bytes).map_err(|e| {
-                (
-                    VIRT_INPUT_ERR_INVALID_UTF8,
-                    format!("text_utf8 is not valid UTF-8: {e}"),
-                )
-            })?
-        };
+        // SAFETY: Forwarded from FFI contract.
+        let text = unsafe { decode_text_utf8(text_utf8, text_len)? };
         session
             .send_text_unicode(text)
             .map_err(|e| (VIRT_INPUT_ERR_RUNTIME, e.to_string()))
@@ -782,6 +819,37 @@ mod tests {
         assert_eq!(offset_of!(VirtInputGamepadVibration, right_motor_speed), 2);
         assert_eq!(offset_of!(VirtInputGamepadVibration, seq), 4);
 
+        assert_eq!(size_of::<VirtInputAttachOptions>(), 40);
+        assert_eq!(align_of::<VirtInputAttachOptions>(), 8);
+        assert_eq!(offset_of!(VirtInputAttachOptions, struct_size), 0);
+        assert_eq!(offset_of!(VirtInputAttachOptions, pid), 4);
+        assert_eq!(offset_of!(VirtInputAttachOptions, hwnd), 8);
+        assert_eq!(offset_of!(VirtInputAttachOptions, dll_path_utf8), 16);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(offset_of!(VirtInputAttachOptions, guard_policy), 24);
+            assert_eq!(offset_of!(VirtInputAttachOptions, timing_profile), 28);
+            assert_eq!(offset_of!(VirtInputAttachOptions, coord_space), 32);
+            assert_eq!(
+                offset_of!(VirtInputAttachOptions, spoof_window_visibility),
+                36
+            );
+            assert_eq!(offset_of!(VirtInputAttachOptions, route_child_windows), 37);
+            assert_eq!(offset_of!(VirtInputAttachOptions, _reserved), 38);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(offset_of!(VirtInputAttachOptions, guard_policy), 20);
+            assert_eq!(offset_of!(VirtInputAttachOptions, timing_profile), 24);
+            assert_eq!(offset_of!(VirtInputAttachOptions, coord_space), 28);
+            assert_eq!(
+                offset_of!(VirtInputAttachOptions, spoof_window_visibility),
+                32
+            );
+            assert_eq!(offset_of!(VirtInputAttachOptions, route_child_windows), 33);
+            assert_eq!(offset_of!(VirtInputAttachOptions, _reserved), 34);
+        }
+
         let opts = virt_input_default_attach_options(42, 0x100);
         assert_eq!(
             opts.struct_size as usize,
@@ -851,6 +919,16 @@ mod tests {
             VIRT_INPUT_ERR_INVALID_ARG
         );
 
+        // Undersized 4-byte buffer must be rejected without reading past byte 4.
+        let small_buf: [u8; 4] = 4u32.to_ne_bytes();
+        #[allow(clippy::cast_ptr_alignment)]
+        let small_ptr = small_buf.as_ptr().cast::<VirtInputAttachOptions>();
+        // SAFETY: `virt_input_attach` reads only the leading 4-byte `struct_size` before rejecting.
+        assert_eq!(
+            unsafe { virt_input_attach(small_ptr, &mut handle) },
+            VIRT_INPUT_ERR_INVALID_ARG
+        );
+
         // Detaching NULL is a safe no-op.
         // SAFETY: NULL is explicitly permitted by `virt_input_detach`.
         assert_eq!(
@@ -869,5 +947,68 @@ mod tests {
             unsafe { virt_input_send_text_utf8(std::ptr::null_mut(), std::ptr::null(), 0) },
             VIRT_INPUT_ERR_NULL_ARG
         );
+    }
+
+    #[test]
+    fn decode_text_utf8_handles_nul_terminated_and_rejects_oversized_len() {
+        let nul_cstr = c"Hello日本語";
+        // SAFETY: Valid NUL-terminated UTF-8 C string.
+        let decoded = unsafe { decode_text_utf8(nul_cstr.as_ptr(), VIRT_INPUT_NUL_TERMINATED) };
+        assert_eq!(decoded.unwrap(), "Hello日本語");
+
+        let bad_nul: [u8; 3] = [0xFF, 0xFE, 0x00];
+        // SAFETY: Valid NUL-terminated byte buffer containing invalid UTF-8.
+        let err = unsafe { decode_text_utf8(bad_nul.as_ptr().cast(), VIRT_INPUT_NUL_TERMINATED) }
+            .unwrap_err();
+        assert_eq!(err.0, VIRT_INPUT_ERR_INVALID_UTF8);
+
+        // `text_len > isize::MAX as usize` (e.g. (size_t)-2 or isize::MAX + 1) must be rejected
+        // before calling `slice::from_raw_parts`.
+        for bad_len in [(isize::MAX as usize) + 1, usize::MAX - 1] {
+            // SAFETY: Non-null pointer; rejected before dereferencing.
+            let err = unsafe { decode_text_utf8(nul_cstr.as_ptr(), bad_len) }.unwrap_err();
+            assert_eq!(err.0, VIRT_INPUT_ERR_INVALID_ARG);
+            assert!(err.1.contains("isize::MAX"), "unexpected err: {}", err.1);
+        }
+    }
+
+    #[test]
+    fn last_error_length_query_and_utf8_boundary_truncation() {
+        let jp = "日本語エラー"; // 6 chars * 3 bytes = 18 bytes
+        set_last_error(jp);
+
+        // Length queries with NULL or 0-length buffer return full UTF-8 byte length.
+        // SAFETY: NULL / 0-length query is explicitly permitted.
+        assert_eq!(
+            unsafe { virt_input_last_error(std::ptr::null_mut(), 0) },
+            18
+        );
+        let mut tiny = [0x55u8; 4];
+        // SAFETY: 0-length query does not write to buffer.
+        assert_eq!(
+            unsafe { virt_input_last_error(tiny.as_mut_ptr().cast(), 0) },
+            18
+        );
+        assert_eq!(tiny, [0x55; 4]);
+
+        // 5-byte buffer holds at most 4 bytes + NUL; byte 4 is inside '本' (bytes 3..6),
+        // so truncation must back up to byte 3 ("日") while still returning full length 18.
+        let mut buf5 = [0xAAu8; 5];
+        // SAFETY: `buf5` is valid for 5 bytes.
+        assert_eq!(
+            unsafe { virt_input_last_error(buf5.as_mut_ptr().cast(), buf5.len()) },
+            18
+        );
+        let s5 = CStr::from_bytes_until_nul(&buf5).unwrap().to_str().unwrap();
+        assert_eq!(s5, "日");
+
+        // 2-byte buffer cannot fit a 3-byte char -> empty NUL-terminated string, full length 18.
+        let mut buf2 = [0xAAu8; 2];
+        // SAFETY: `buf2` is valid for 2 bytes.
+        assert_eq!(
+            unsafe { virt_input_last_error(buf2.as_mut_ptr().cast(), buf2.len()) },
+            18
+        );
+        assert_eq!(buf2[0], 0);
     }
 }
