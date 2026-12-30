@@ -1316,14 +1316,19 @@ mod tests {
             thumb_ry: 8000,
         };
 
-        // 1. Stale odd header recovered by set_gamepad_state publishes clean state_b.
+        // 1. Stale odd header recovered by set_gamepad_state publishes clean state_b after timeout.
         shm.set_gamepad_state(0, state_a);
         let prev = shm.ext_reserved[0].load(Ordering::Acquire);
         shm.ext_reserved[0].store(prev | 1, Ordering::Release);
         shm.ext_reserved[1].store(0xDEAD_BEEF_CAFE_BABE, Ordering::Relaxed);
         shm.ext_reserved[2].store(0x1234_5678, Ordering::Relaxed);
 
+        let started = std::time::Instant::now();
         shm.set_gamepad_state(0, state_b);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(30),
+            "stale-odd recovery must wait for the timeout before preempting"
+        );
         assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
         let (pkt, st) = shm.read_gamepad_state(0).expect("recovered slot 0");
         assert!(pkt > 1);
@@ -1341,12 +1346,40 @@ mod tests {
         assert!(pkt2 > pkt);
         assert_eq!(st2, GamepadState::neutral());
 
-        // 3. Stale odd header recovered by disconnect_all_gamepads clears slot cleanly.
+        // 3. Stale odd header (connected) recovered by reset_gamepad preserves connected=true & neutralizes.
+        shm.set_gamepad_state(0, state_b);
+        let prev = shm.ext_reserved[0].load(Ordering::Acquire);
+        shm.ext_reserved[0].store(prev | 1, Ordering::Release);
+        shm.ext_reserved[1].store(0xDEAD_BEEF_CAFE_BABE, Ordering::Relaxed);
+        shm.ext_reserved[2].store(0x1234_5678, Ordering::Relaxed);
+
+        shm.reset_gamepad(0);
+        assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
+        assert!(shm.is_gamepad_connected(0));
+        let (pkt3, st3) = shm
+            .read_gamepad_state(0)
+            .expect("reset_gamepad must preserve connected on stale-odd recovery");
+        assert!(pkt3 > pkt2);
+        assert_eq!(st3, GamepadState::neutral());
+
+        // 4. Stale odd header recovered by disconnect_all_gamepads clears slot cleanly.
         let prev = shm.ext_reserved[0].load(Ordering::Acquire);
         shm.ext_reserved[0].store(prev | 1, Ordering::Release);
         shm.disconnect_all_gamepads();
         assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
         assert!(!shm.is_gamepad_connected(0));
+        assert_eq!(shm.read_gamepad_state(0), None);
+
+        // 5. Stale odd header (disconnected) recovered by reset_gamepad must NOT resurrect connected.
+        let prev_disc = shm.ext_reserved[0].load(Ordering::Acquire);
+        assert_eq!(prev_disc >> 32, 0);
+        shm.ext_reserved[0].store(prev_disc | 1, Ordering::Release);
+        shm.reset_gamepad(0);
+        assert_eq!(shm.ext_reserved[0].load(Ordering::Acquire) & 1, 0);
+        assert!(
+            !shm.is_gamepad_connected(0),
+            "reset_gamepad must not resurrect disconnected slot during stale-odd recovery"
+        );
         assert_eq!(shm.read_gamepad_state(0), None);
     }
 

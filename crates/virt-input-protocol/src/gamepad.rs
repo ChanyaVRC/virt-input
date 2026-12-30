@@ -42,6 +42,11 @@ const fn next_even_seq(even_seq: u32) -> u32 {
     }
 }
 
+#[inline]
+fn odd_header(even_seq: u32, prev: u64) -> u64 {
+    u64::from(even_seq | 1) | (prev & HEADER_CONNECTED_BIT)
+}
+
 /// Virtual XInput controller input snapshot matching Win32 `XINPUT_GAMEPAD`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -166,7 +171,7 @@ impl SharedVirtInputState {
                     };
 
                 if let Some((w0, w1)) = words {
-                    let odd_hdr = u64::from(prev_seq | 1) | (prev & HEADER_CONNECTED_BIT);
+                    let odd_hdr = odd_header(prev_seq, prev);
                     match self.ext_reserved[base].compare_exchange_weak(
                         prev,
                         odd_hdr,
@@ -228,7 +233,7 @@ impl SharedVirtInputState {
             // takes ownership if a peer process died mid-write, then overwrite both data words.
             let prev_seq = (prev as u32) & !1u32;
             let rec_seq = next_even_seq(prev_seq);
-            let rec_odd = u64::from(rec_seq | 1) | (prev & HEADER_CONNECTED_BIT);
+            let rec_odd = odd_header(rec_seq, prev);
             match self.ext_reserved[base].compare_exchange(
                 prev,
                 rec_odd,
@@ -365,5 +370,21 @@ impl SharedVirtInputState {
             right_motor_speed: ((raw >> 16) & 0xFFFF) as u16,
             seq: (raw >> 32) as u32,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_header_sets_odd_bit_and_preserves_only_connected_flag() {
+        assert_eq!(odd_header(4, 0), 5);
+        assert_eq!(
+            odd_header(4, HEADER_CONNECTED_BIT | 4),
+            HEADER_CONNECTED_BIT | 5
+        );
+        assert_eq!(odd_header(4, !0u64), HEADER_CONNECTED_BIT | 5);
+        assert_eq!(odd_header(0, 0xFFFF_FFFF), 1);
     }
 }
