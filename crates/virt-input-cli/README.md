@@ -12,13 +12,16 @@ Both `virt_input_hook.dll` and `virt-input-cli.exe` are placed in `target/releas
 
 ## Single-Shot Subcommands
 
+Each single-shot command attaches, waits briefly (up to 200 ms) for queued events to drain on the target UI thread, and detaches on exit. Stateful one-shot commands (`gamepad` and `key --action down`) accept `--hold-ms <ms>` (default `100`) to hold the input before detaching; **use `session` mode for continuous holds**.
+
 ```sh
 virt-input-cli status --pid 12345 --hwnd 0x001A04B2 --policy target-only
 virt-input-cli click  --pid 12345 --hwnd 0x001A04B2 --x 240 --y 180 --coord client
 virt-input-cli text   --pid 12345 --hwnd 0x001A04B2 "こんにちは😀"
 virt-input-cli key    --pid 12345 --hwnd 0x001A04B2 --vk 0x20 --action tap
+virt-input-cli key    --pid 12345 --hwnd 0x001A04B2 --vk 0x57 --action down --hold-ms 250
 virt-input-cli hwheel --pid 12345 --hwnd 0x001A04B2 --delta 2
-virt-input-cli gamepad --pid 12345 --hwnd 0x001A04B2 --user 0 --buttons 0x1000 --lx 16000
+virt-input-cli gamepad --pid 12345 --hwnd 0x001A04B2 --user 0 --buttons 0x1000 --lx 16000 --hold-ms 150
 ```
 
 ## Persistent JSONL Session Mode (`session`)

@@ -11,7 +11,7 @@ name = "virt-input-cli"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 virt-input-host = { path = "../virt-input-host", features = ["serde"] }

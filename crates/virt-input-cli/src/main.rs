@@ -6,13 +6,17 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use virt_input_host::{
     AntiCheatPolicy, AttachConfig, CoordSpace, GamepadState, MouseButton, TimingProfile,
-    VirtInputSession,
+    VirtInputError, VirtInputSession,
 };
+
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const ONESHOT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPolicy {
@@ -223,6 +227,9 @@ enum Commands {
         /// Send `WM_SYSKEYDOWN` / `WM_SYSKEYUP`.
         #[arg(long)]
         sys: bool,
+        /// Milliseconds to hold the key before detaching when `--action down` is used (use `session` for continuous holds).
+        #[arg(long, default_value_t = 100)]
+        hold_ms: u64,
     },
     /// Send vertical mouse wheel scroll notches.
     Wheel {
@@ -273,6 +280,9 @@ enum Commands {
         /// Reset the virtual gamepad slot to neutral while keeping it connected.
         #[arg(long)]
         reset: bool,
+        /// Milliseconds to hold the gamepad state before detaching (use `session` for continuous holds).
+        #[arg(long, default_value_t = 100)]
+        hold_ms: u64,
     },
     /// Persistent JSONL streaming session (reads 1 JSON command/line on stdin, writes 1 JSON reply/line on stdout).
     Session {
@@ -410,41 +420,44 @@ enum SessionCommand {
     Quit,
 }
 
-fn emit_json(val: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{val}");
-    let _ = out.flush();
+fn emit_json_to<W: Write>(out: &mut W, val: &Value) -> io::Result<()> {
+    writeln!(out, "{val}")?;
+    out.flush()
+}
+
+fn emit_json(val: &Value) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    emit_json_to(&mut out, val)
+}
+
+fn is_broken_pipe(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::BrokenPipe
+}
+
+fn unit_reply(res: Result<(), VirtInputError>) -> (Value, bool) {
+    match res {
+        Ok(()) => (json!({"ok": true}), false),
+        Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
+    }
 }
 
 fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (Value, bool) {
     match cmd {
         SessionCommand::Move { x, y, buttons_mask } => {
-            match session.send_mouse_move(x, y, buttons_mask) {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            }
+            unit_reply(session.send_mouse_move(x, y, buttons_mask))
         }
         SessionCommand::Click {
             x,
             y,
             button,
             modifiers,
-        } => {
-            let res = if modifiers.is_empty() {
-                session.send_mouse_click(x, y, button)
-            } else {
-                session.send_mouse_click_with_modifiers(x, y, button, &modifiers)
-            };
-            match res {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            }
-        }
+        } => unit_reply(if modifiers.is_empty() {
+            session.send_mouse_click(x, y, button)
+        } else {
+            session.send_mouse_click_with_modifiers(x, y, button, &modifiers)
+        }),
         SessionCommand::Dblclick { x, y, button } => {
-            match session.send_mouse_double_click(x, y, button) {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            }
+            unit_reply(session.send_mouse_double_click(x, y, button))
         }
         SessionCommand::Drag {
             from_x,
@@ -452,40 +465,16 @@ fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (V
             to_x,
             to_y,
             button,
-        } => match session.send_mouse_drag(from_x, from_y, to_x, to_y, button) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
+        } => unit_reply(session.send_mouse_drag(from_x, from_y, to_x, to_y, button)),
         SessionCommand::Button { x, y, button, down } => {
-            match session.send_mouse_button(x, y, button, down) {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            }
+            unit_reply(session.send_mouse_button(x, y, button, down))
         }
-        SessionCommand::Wheel { delta } => match session.send_wheel(delta) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
-        SessionCommand::Hwheel { delta } => match session.send_hwheel(delta) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
-        SessionCommand::Relative { dx, dy } => match session.send_mouse_relative(dx, dy) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
-        SessionCommand::Key { vk, down } => match session.send_key(vk, down) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
-        SessionCommand::Syskey { vk, down } => match session.send_sys_key(vk, down) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
-        SessionCommand::Text { text } => match session.send_text_unicode(&text) {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
+        SessionCommand::Wheel { delta } => unit_reply(session.send_wheel(delta)),
+        SessionCommand::Hwheel { delta } => unit_reply(session.send_hwheel(delta)),
+        SessionCommand::Relative { dx, dy } => unit_reply(session.send_mouse_relative(dx, dy)),
+        SessionCommand::Key { vk, down } => unit_reply(session.send_key(vk, down)),
+        SessionCommand::Syskey { vk, down } => unit_reply(session.send_sys_key(vk, down)),
+        SessionCommand::Text { text } => unit_reply(session.send_text_unicode(&text)),
         SessionCommand::Gamepad {
             user_index,
             connected,
@@ -497,40 +486,24 @@ fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (V
             thumb_ly,
             thumb_rx,
             thumb_ry,
-        } => {
-            let res = if connected == Some(false) {
-                session.set_gamepad_connected(user_index, false)
-            } else if reset {
-                session.reset_gamepad(user_index)
-            } else if connected == Some(true)
-                && buttons == 0
-                && left_trigger == 0
-                && right_trigger == 0
-                && thumb_lx == 0
-                && thumb_ly == 0
-                && thumb_rx == 0
-                && thumb_ry == 0
-            {
-                session.set_gamepad_connected(user_index, true)
-            } else {
-                session.send_gamepad_state(
-                    user_index,
-                    GamepadState {
-                        buttons,
-                        left_trigger,
-                        right_trigger,
-                        thumb_lx,
-                        thumb_ly,
-                        thumb_rx,
-                        thumb_ry,
-                    },
-                )
-            };
-            match res {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            }
-        }
+        } => unit_reply(if connected == Some(false) {
+            session.set_gamepad_connected(user_index, false)
+        } else if reset {
+            session.reset_gamepad(user_index)
+        } else {
+            session.send_gamepad_state(
+                user_index,
+                GamepadState {
+                    buttons,
+                    left_trigger,
+                    right_trigger,
+                    thumb_lx,
+                    thumb_ly,
+                    thumb_rx,
+                    thumb_ry,
+                },
+            )
+        }),
         SessionCommand::GamepadVibration { user_index } => {
             match session.gamepad_vibration(user_index) {
                 Ok(v) => (
@@ -546,19 +519,136 @@ fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (V
             }
         }
         SessionCommand::Retarget { hwnd } => match parse_hwnd_value(&hwnd) {
-            Ok(h) => match session.retarget_hwnd(h) {
-                Ok(()) => (json!({"ok": true}), false),
-                Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-            },
+            Ok(h) => unit_reply(session.retarget_hwnd(h)),
             Err(e) => (json!({"ok": false, "error": e}), false),
         },
-        SessionCommand::ReleaseAll => match session.release_all() {
-            Ok(()) => (json!({"ok": true}), false),
-            Err(e) => (json!({"ok": false, "error": e.to_string()}), false),
-        },
+        SessionCommand::ReleaseAll => unit_reply(session.release_all()),
         SessionCommand::Status => (json!({"ok": true, "status": session.status()}), false),
         SessionCommand::Detach => (json!({"ok": true, "event": "detached"}), true),
         SessionCommand::Quit => (json!({"ok": true, "event": "quit"}), true),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineStatus {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<ReadLineStatus> {
+    buf.clear();
+    let n = reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(ReadLineStatus::Eof);
+    }
+    if buf.len() > max_bytes {
+        if !buf.ends_with(b"\n") {
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) => break,
+                    Ok(available) => {
+                        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = available.len();
+                        reader.consume(len);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        buf.clear();
+        return Ok(ReadLineStatus::TooLong);
+    }
+    Ok(ReadLineStatus::Line)
+}
+
+fn run_session_loop<R: BufRead, W: Write, F>(
+    reader: &mut R,
+    writer: &mut W,
+    max_line_bytes: usize,
+    mut dispatch: F,
+) -> ExitCode
+where
+    F: FnMut(SessionCommand) -> (Value, bool),
+{
+    let mut buf = Vec::new();
+    loop {
+        match read_bounded_line(reader, &mut buf, max_line_bytes) {
+            Ok(ReadLineStatus::Eof) => return ExitCode::SUCCESS,
+            Ok(ReadLineStatus::TooLong) => {
+                let err = json!({
+                    "ok": false,
+                    "error": format!("line_too_long: exceeds {max_line_bytes} bytes"),
+                });
+                match emit_json_to(writer, &err) {
+                    Ok(()) => {}
+                    Err(e) if is_broken_pipe(&e) => return ExitCode::SUCCESS,
+                    Err(_) => return ExitCode::FAILURE,
+                }
+            }
+            Ok(ReadLineStatus::Line) => {
+                let line = match std::str::from_utf8(&buf) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let err = json!({
+                            "ok": false,
+                            "error": format!("invalid_utf8_line: {e}"),
+                        });
+                        match emit_json_to(writer, &err) {
+                            Ok(()) => continue,
+                            Err(w) if is_broken_pipe(&w) => return ExitCode::SUCCESS,
+                            Err(_) => return ExitCode::FAILURE,
+                        }
+                    }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<SessionCommand>(trimmed) {
+                    Ok(cmd) => {
+                        let (reply, should_exit) = dispatch(cmd);
+                        match emit_json_to(writer, &reply) {
+                            Ok(()) => {}
+                            Err(e) if is_broken_pipe(&e) => return ExitCode::SUCCESS,
+                            Err(_) => return ExitCode::FAILURE,
+                        }
+                        if should_exit {
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                    Err(e) => {
+                        let err = json!({
+                            "ok": false,
+                            "error": format!("invalid_json_command: {e}"),
+                        });
+                        match emit_json_to(writer, &err) {
+                            Ok(()) => {}
+                            Err(w) if is_broken_pipe(&w) => return ExitCode::SUCCESS,
+                            Err(_) => return ExitCode::FAILURE,
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = emit_json_to(
+                    writer,
+                    &json!({"ok": false, "error": format!("stdin_io_error: {e}")}),
+                );
+                return ExitCode::FAILURE;
+            }
+        }
     }
 }
 
@@ -566,41 +656,44 @@ fn run_session(target: &TargetArgs) -> ExitCode {
     let session = match VirtInputSession::attach(target.to_attach_config()) {
         Ok(s) => s,
         Err(e) => {
-            emit_json(&json!({"ok": false, "error": e.to_string()}));
+            let _ = emit_json(&json!({"ok": false, "error": e.to_string()}));
             return ExitCode::FAILURE;
         }
     };
-    emit_json(&json!({
+    if let Err(e) = emit_json(&json!({
         "ok": true,
         "event": "attached",
         "status": session.status(),
-    }));
-
-    let reader = BufReader::new(std::io::stdin());
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
+    })) {
+        session.detach();
+        return if is_broken_pipe(&e) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<SessionCommand>(trimmed) {
-            Ok(cmd) => {
-                let (reply, should_exit) = handle_session_command(&session, cmd);
-                emit_json(&reply);
-                if should_exit {
-                    break;
-                }
-            }
-            Err(e) => {
-                emit_json(&json!({"ok": false, "error": format!("invalid_json_command: {e}")}));
-            }
-        }
     }
 
+    let mut reader = BufReader::new(io::stdin().lock());
+    let mut writer = io::stdout().lock();
+    let code = run_session_loop(&mut reader, &mut writer, MAX_LINE_BYTES, |cmd| {
+        handle_session_command(&session, cmd)
+    });
     session.detach();
-    ExitCode::SUCCESS
+    code
+}
+
+fn wait_for_events_drained(session: &VirtInputSession, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let st = session.status();
+        if st.events_sent == 0 || st.dll_events_processed >= st.events_sent {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn run_oneshot<F>(target: &TargetArgs, action: F) -> ExitCode
@@ -610,19 +703,22 @@ where
     let session = match VirtInputSession::attach(target.to_attach_config()) {
         Ok(s) => s,
         Err(e) => {
-            emit_json(&json!({"ok": false, "error": e.to_string()}));
+            let _ = emit_json(&json!({"ok": false, "error": e.to_string()}));
             return ExitCode::FAILURE;
         }
     };
     let result = action(&session);
+    if result.is_ok() {
+        wait_for_events_drained(&session, ONESHOT_DRAIN_TIMEOUT);
+    }
     session.detach();
     match result {
         Ok(val) => {
-            emit_json(&val);
+            let _ = emit_json(&val);
             ExitCode::SUCCESS
         }
         Err(e) => {
-            emit_json(&json!({"ok": false, "error": e}));
+            let _ = emit_json(&json!({"ok": false, "error": e}));
             ExitCode::FAILURE
         }
     }
@@ -685,6 +781,7 @@ fn main() -> ExitCode {
             vk,
             action,
             sys,
+            hold_ms,
         } => run_oneshot(&target, |s| {
             let send = |down: bool| {
                 if sys {
@@ -698,7 +795,12 @@ fn main() -> ExitCode {
                     send(true).map_err(|e| e.to_string())?;
                     send(false).map_err(|e| e.to_string())?;
                 }
-                KeyAction::Down => send(true).map_err(|e| e.to_string())?,
+                KeyAction::Down => {
+                    send(true).map_err(|e| e.to_string())?;
+                    if hold_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(hold_ms));
+                    }
+                }
                 KeyAction::Up => send(false).map_err(|e| e.to_string())?,
             }
             Ok(json!({"ok": true}))
@@ -727,6 +829,7 @@ fn main() -> ExitCode {
             ry,
             disconnect,
             reset,
+            hold_ms,
         } => run_oneshot(&target, |s| {
             if disconnect {
                 s.set_gamepad_connected(user, false)
@@ -747,6 +850,9 @@ fn main() -> ExitCode {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+                if hold_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(hold_ms));
+                }
             }
             Ok(json!({"ok": true}))
         }),
@@ -827,5 +933,131 @@ mod tests {
             }
             _ => panic!("expected Session"),
         }
+
+        let gp_cli = Cli::try_parse_from([
+            "virt-input-cli",
+            "gamepad",
+            "--pid",
+            "1234",
+            "--hwnd",
+            "0x10",
+            "--buttons",
+            "0x1000",
+            "--hold-ms",
+            "250",
+        ])
+        .expect("parse gamepad args");
+        match gp_cli.command {
+            Commands::Gamepad {
+                buttons, hold_ms, ..
+            } => {
+                assert_eq!(buttons, 0x1000);
+                assert_eq!(hold_ms, 250);
+            }
+            _ => panic!("expected Gamepad"),
+        }
+
+        let key_cli = Cli::try_parse_from([
+            "virt-input-cli",
+            "key",
+            "--pid",
+            "1234",
+            "--hwnd",
+            "0x10",
+            "--vk",
+            "0x57",
+            "--action",
+            "down",
+        ])
+        .expect("parse key args");
+        match key_cli.command {
+            Commands::Key { hold_ms, .. } => assert_eq!(hold_ms, 100),
+            _ => panic!("expected Key"),
+        }
+    }
+
+    #[test]
+    fn session_loop_reports_invalid_json_invalid_utf8_and_oversized_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{not valid json\n");
+        input.extend_from_slice(&[0x82, 0xA0, b'\n']); // Shift-JIS bytes (invalid UTF-8)
+        input.extend_from_slice(&[b'x'; 80]);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"cmd":"quit"}"#);
+        input.push(b'\n');
+
+        let mut reader = BufReader::new(io::Cursor::new(input));
+        let mut out = Vec::new();
+        let code = run_session_loop(&mut reader, &mut out, 64, |cmd| match cmd {
+            SessionCommand::Quit => (json!({"ok": true, "event": "quit"}), true),
+            other => panic!("unexpected command: {other:?}"),
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .expect("utf8 output")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json reply"))
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["ok"], Value::Bool(false));
+        assert!(
+            lines[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_json_command")
+        );
+        assert_eq!(lines[1]["ok"], Value::Bool(false));
+        assert!(
+            lines[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid_utf8_line")
+        );
+        assert_eq!(lines[2]["ok"], Value::Bool(false));
+        assert!(
+            lines[2]["error"]
+                .as_str()
+                .unwrap()
+                .contains("line_too_long")
+        );
+        assert_eq!(lines[3]["ok"], Value::Bool(true));
+        assert_eq!(lines[3]["event"], Value::String("quit".to_string()));
+    }
+
+    #[test]
+    fn session_loop_handles_stdin_io_error_and_stdout_broken_pipe() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated stdin failure"))
+            }
+        }
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut bad_reader = BufReader::new(FailingReader);
+        let mut out = Vec::new();
+        let code = run_session_loop(&mut bad_reader, &mut out, 64, |_| {
+            (json!({"ok": true}), false)
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        let reply: Value = serde_json::from_slice(&out).expect("error json");
+        assert_eq!(reply["ok"], Value::Bool(false));
+        assert!(reply["error"].as_str().unwrap().contains("stdin_io_error"));
+
+        let mut ok_reader = BufReader::new(io::Cursor::new(&b"{\"cmd\":\"status\"}\n"[..]));
+        let mut broken = BrokenPipeWriter;
+        let code = run_session_loop(&mut ok_reader, &mut broken, 64, |_| {
+            (json!({"ok": true}), false)
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 }
