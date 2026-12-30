@@ -1,0 +1,779 @@
+//! Lock-free, fixed-width (`#[repr(C)]`) shared-memory IPC protocol v3 for isolated virtual input.
+//!
+//! Designed with zero external dependencies and identical memory layout across 64-bit (`x86_64`)
+//! and 32-bit (`x86` / WoW64) Windows binaries so a 64-bit host can safely drive both 64-bit and
+//! 32-bit target processes.
+
+pub mod audio;
+pub mod gamepad;
+
+pub use gamepad::{
+    GAMEPAD_BTN_A, GAMEPAD_BTN_B, GAMEPAD_BTN_BACK, GAMEPAD_BTN_DPAD_DOWN, GAMEPAD_BTN_DPAD_LEFT,
+    GAMEPAD_BTN_DPAD_RIGHT, GAMEPAD_BTN_DPAD_UP, GAMEPAD_BTN_GUIDE, GAMEPAD_BTN_LEFT_SHOULDER,
+    GAMEPAD_BTN_LEFT_THUMB, GAMEPAD_BTN_RIGHT_SHOULDER, GAMEPAD_BTN_RIGHT_THUMB, GAMEPAD_BTN_START,
+    GAMEPAD_BTN_X, GAMEPAD_BTN_Y, GamepadState, GamepadVibration, XUSER_MAX_COUNT,
+};
+
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Magic tag `"VIP3"` identifying a valid v3 [`SharedVirtInputState`] mapping.
+pub const SHM_MAGIC: u32 = 0x5649_5033;
+/// Current binary ABI version of [`SharedVirtInputState`].
+pub const SHM_VERSION: u32 = 3;
+/// Power-of-two capacity of the SPSC event ring buffer.
+pub const EVENT_RING_CAP: usize = 128;
+/// Default Windows `Local\` kernel object prefix for virtual-input shared memory & events.
+pub const DEFAULT_IPC_PREFIX: &str = "VirtInput";
+
+// =============================================================================
+// Event Kinds
+// =============================================================================
+
+pub const EVT_NONE: u32 = 0;
+/// Mouse move. `arg0 = x`, `arg1 = y`, `arg2 = mk_buttons_mask`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_MOVE: u32 = 1;
+/// Mouse button down. `arg0 = x`, `arg1 = y`, `arg2 = BTN_*`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_DOWN: u32 = 2;
+/// Mouse button up. `arg0 = x`, `arg1 = y`, `arg2 = BTN_*`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_UP: u32 = 3;
+/// Vertical mouse wheel. `arg0 = x`, `arg1 = y`, `arg2 = wheel_delta`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_WHEEL: u32 = 4;
+/// Key down. `arg0 = vk`, `arg1 = scan_code`, `arg2 = extended (0/1)`.
+pub const EVT_KEY_DOWN: u32 = 5;
+/// Key up. `arg0 = vk`, `arg1 = scan_code`, `arg2 = extended (0/1)`.
+pub const EVT_KEY_UP: u32 = 6;
+/// Relative raw mouse delta. `arg0 = dx`, `arg1 = dy`, `arg2 = 0`.
+pub const EVT_RAW_MOUSE_DELTA: u32 = 7;
+/// Releases all virtual keys, mouse buttons, and virtual capture state.
+pub const EVT_RELEASE_ALL: u32 = 8;
+/// Sends synthetic `WM_ACTIVATEAPP` / `WM_NCACTIVATE` / `WM_ACTIVATE` / `WM_SETFOCUS`.
+pub const EVT_ACTIVATE_WINDOW: u32 = 9;
+/// Reserved for Phase 2: Unicode character input (`WM_CHAR` / `WM_UNICHAR`).
+/// `arg0 = unicode_scalar_or_utf16`, `arg1 = repeat_count`.
+pub const EVT_CHAR: u32 = 10;
+/// Reserved for Phase 2: Horizontal mouse wheel (`WM_MOUSEHWHEEL`).
+/// `arg0 = x`, `arg1 = y`, `arg2 = wheel_delta`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_HWHEEL: u32 = 11;
+/// Reserved for Phase 2: Mouse double-click (`WM_*BUTTONDBLCLK`).
+/// `arg0 = x`, `arg1 = y`, `arg2 = BTN_*`, `flags` carries [`CoordSpace`].
+pub const EVT_MOUSE_DBLCLK: u32 = 12;
+/// Retargets active input to a new `HWND` within the same process.
+/// `arg0 = hwnd_low_32`, `arg1 = hwnd_high_32`.
+pub const EVT_RETARGET_HWND: u32 = 13;
+
+// =============================================================================
+// Mouse Buttons & Coordinate Space Flags
+// =============================================================================
+
+pub const BTN_LEFT: i32 = 0;
+pub const BTN_RIGHT: i32 = 1;
+pub const BTN_MIDDLE: i32 = 2;
+pub const BTN_X1: i32 = 3;
+pub const BTN_X2: i32 = 4;
+
+/// Bitmask for coordinate space encoded in [`VirtInputEvent::flags`] bits `0..2`.
+pub const EVT_FLAG_COORD_SPACE_MASK: u32 = 0x0003;
+/// Coordinates in `arg0`/`arg1` are Win32 screen coordinates.
+pub const EVT_FLAG_COORD_SCREEN: u32 = 0x0000;
+/// Coordinates in `arg0`/`arg1` are target-window client pixel coordinates.
+pub const EVT_FLAG_COORD_CLIENT: u32 = 0x0001;
+/// Coordinates in `arg0`/`arg1` are normalized `0..=65535` (`Q16`) client-area coordinates.
+pub const EVT_FLAG_COORD_NORMALIZED_Q16: u32 = 0x0002;
+/// Optional event flag: use `WM_SYSKEYDOWN`/`WM_SYSKEYUP` for Alt-modified key events.
+pub const EVT_FLAG_SYSKEY: u32 = 0x0004;
+/// Optional event flag on [`EVT_CHAR`]: dispatch `WM_UNICHAR` instead of UTF-16 `WM_CHAR`.
+pub const EVT_FLAG_UNICHAR: u32 = 0x0008;
+
+// =============================================================================
+// Shared State Feature Flags (`SharedVirtInputState::reserved_flags`)
+// =============================================================================
+
+/// When set in [`SharedVirtInputState::reserved_flags`], hooks `IsWindowVisible` -> `TRUE` and
+/// `IsIconic` -> `FALSE` for `target_hwnd` and its child windows while active.
+pub const SHM_FLAG_SPOOF_WINDOW_VISIBILITY: u32 = 1 << 0;
+/// When set in [`SharedVirtInputState::reserved_flags`], resolves child HWNDs under virtual
+/// mouse coordinates (`ChildWindowFromPointEx`) and routes mouse/key/char events to clicked child
+/// controls (e.g. Win32 Edit/Button, Electron/CEF `Chrome_RenderWidgetHostHWND`).
+pub const SHM_FLAG_ROUTE_CHILD_WINDOWS: u32 = 1 << 1;
+
+/// Maximum value for Q16 normalized coordinate encoding (`0..=65535` maps to `0.0..=1.0`).
+pub const NORMALIZED_Q16_MAX: i32 = 65_535;
+
+/// Encodes a normalized `0.0..=1.0` coordinate into `0..=65535` (`Q16`).
+#[inline]
+pub fn encode_normalized_q16(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * (NORMALIZED_Q16_MAX as f32)).round() as i32
+}
+
+/// Decodes a `0..=65535` (`Q16`) coordinate into a pixel offset inside `[0, span)`.
+#[inline]
+pub fn decode_normalized_q16(q16: i32, span_px: i32) -> i32 {
+    let clamped = q16.clamp(0, NORMALIZED_Q16_MAX) as i64;
+    let span = span_px.max(1) as i64;
+    ((clamped * span) / (NORMALIZED_Q16_MAX as i64)) as i32
+}
+
+// =============================================================================
+// Installed Hook Bitmask
+// =============================================================================
+
+pub const HOOK_MASK_GET_FOREGROUND: u32 = 1 << 0;
+pub const HOOK_MASK_GET_ACTIVE: u32 = 1 << 1;
+pub const HOOK_MASK_GET_FOCUS: u32 = 1 << 2;
+pub const HOOK_MASK_GET_CURSOR_POS: u32 = 1 << 3;
+pub const HOOK_MASK_GET_PHYS_CURSOR_POS: u32 = 1 << 4;
+pub const HOOK_MASK_SET_CURSOR_POS: u32 = 1 << 5;
+pub const HOOK_MASK_CLIP_CURSOR: u32 = 1 << 6;
+pub const HOOK_MASK_GET_CLIP_CURSOR: u32 = 1 << 7;
+pub const HOOK_MASK_GET_ASYNC_KEY_STATE: u32 = 1 << 8;
+pub const HOOK_MASK_GET_KEY_STATE: u32 = 1 << 9;
+pub const HOOK_MASK_GET_KEYBOARD_STATE: u32 = 1 << 10;
+pub const HOOK_MASK_GET_RAW_INPUT_DATA: u32 = 1 << 11;
+pub const HOOK_MASK_WINDOW_FROM_POINT: u32 = 1 << 12;
+pub const HOOK_MASK_TRACK_MOUSE_EVENT: u32 = 1 << 13;
+pub const HOOK_MASK_SET_CAPTURE: u32 = 1 << 14;
+pub const HOOK_MASK_GET_CAPTURE: u32 = 1 << 15;
+pub const HOOK_MASK_RELEASE_CAPTURE: u32 = 1 << 16;
+pub const HOOK_MASK_WASAPI_AUDIO_TAP: u32 = 1 << 17;
+// Reserved bits for Phase 2 hooks
+pub const HOOK_MASK_GET_MESSAGE_POS: u32 = 1 << 18;
+pub const HOOK_MASK_GET_RAW_INPUT_BUFFER: u32 = 1 << 19;
+pub const HOOK_MASK_IS_WINDOW_VISIBLE: u32 = 1 << 20;
+pub const HOOK_MASK_IS_ICONIC: u32 = 1 << 21;
+pub const HOOK_MASK_XINPUT: u32 = 1 << 22;
+pub const HOOK_MASK_DINPUT: u32 = 1 << 23;
+
+// =============================================================================
+// Kernel Object Naming
+// =============================================================================
+
+/// Formats the Windows named shared-memory path for a given prefix and target PID.
+pub fn shm_name_with_prefix(prefix: &str, pid: u32) -> String {
+    format!("Local\\{prefix}_{pid}")
+}
+
+/// Formats the Windows named wake-event path for a given prefix and target PID.
+pub fn event_name_with_prefix(prefix: &str, pid: u32) -> String {
+    format!("Local\\{prefix}Evt_{pid}")
+}
+
+/// Formats the default Windows named shared-memory path (`Local\VirtInput_<pid>`).
+pub fn shm_name_for_pid(pid: u32) -> String {
+    shm_name_with_prefix(DEFAULT_IPC_PREFIX, pid)
+}
+
+/// Formats the default Windows named wake-event path (`Local\VirtInputEvt_<pid>`).
+pub fn event_name_for_pid(pid: u32) -> String {
+    event_name_with_prefix(DEFAULT_IPC_PREFIX, pid)
+}
+
+// =============================================================================
+// Fixed-Width Event Slot & Shared State (v3)
+// =============================================================================
+
+/// Fixed-width 32-byte ring-buffer slot shared between host producer and DLL consumer.
+#[repr(C)]
+pub struct VirtInputEventSlot {
+    /// `0` = empty, non-zero = ready event sequence number.
+    pub seq: AtomicU32,
+    pub kind: AtomicU32,
+    pub flags: AtomicU32,
+    pub arg0: AtomicI32,
+    pub arg1: AtomicI32,
+    pub arg2: AtomicI32,
+    pub arg3: AtomicI32,
+    pub reserved: AtomicU32,
+}
+
+/// Plain-value copy of an event enqueued into or popped from [`SharedVirtInputState::ring`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtInputEvent {
+    pub kind: u32,
+    pub flags: u32,
+    pub arg0: i32,
+    pub arg1: i32,
+    pub arg2: i32,
+    pub arg3: i32,
+}
+
+impl VirtInputEvent {
+    /// Convenience constructor with `flags = 0` and `arg3 = 0`.
+    #[inline]
+    pub const fn new(kind: u32, arg0: i32, arg1: i32, arg2: i32) -> Self {
+        Self {
+            kind,
+            flags: 0,
+            arg0,
+            arg1,
+            arg2,
+            arg3: 0,
+        }
+    }
+
+    /// Convenience constructor with explicit `flags` and `arg3 = 0`.
+    #[inline]
+    pub const fn with_flags(kind: u32, flags: u32, arg0: i32, arg1: i32, arg2: i32) -> Self {
+        Self {
+            kind,
+            flags,
+            arg0,
+            arg1,
+            arg2,
+            arg3: 0,
+        }
+    }
+}
+
+/// Lock-free, fixed-width `#[repr(C)]` shared-memory block between host and hook DLL (v3).
+///
+/// Every field uses explicit-width atomics (`AtomicU32` / `AtomicU64` / `AtomicI32` / `AtomicU8`)
+/// at naturally 8-byte aligned offsets with zero implicit padding, guaranteeing identical binary
+/// layout between 64-bit (`x86_64`) and 32-bit (`x86` / WoW64) builds.
+#[repr(C)]
+pub struct SharedVirtInputState {
+    // --- Header & lifecycle handshake (offsets 0..32) ---
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    /// `1` = isolated virtual input active; `0` = instant passthrough & zero interference.
+    pub active: AtomicU32,
+    /// `1` = host requested clean detach (DLL releases virtual state and idles in passthrough).
+    pub detach_requested: AtomicU32,
+    /// Monotonic generation bumped by the host on every attach / re-attach.
+    pub host_generation: AtomicU64,
+    /// Echoed by the DLL once it has synced WndProc subclassing & heartbeat for `host_generation`.
+    pub dll_generation: AtomicU64,
+
+    // --- Target window, virtual cursor & clip rect (offsets 32..72) ---
+    /// Target window `HWND` stored as fixed-width `u64` (sign/zero extended from `isize`).
+    pub target_hwnd: AtomicU64,
+    /// Virtual cursor X in Win32 screen coordinates.
+    pub cursor_screen_x: AtomicI32,
+    /// Virtual cursor Y in Win32 screen coordinates.
+    pub cursor_screen_y: AtomicI32,
+    /// `1` when the target app has set a virtual clip rect via `ClipCursor`.
+    pub clip_rect_active: AtomicU32,
+    /// Reserved flags for future protocol extensions.
+    pub reserved_flags: AtomicU32,
+    pub clip_rect_left: AtomicI32,
+    pub clip_rect_top: AtomicI32,
+    pub clip_rect_right: AtomicI32,
+    pub clip_rect_bottom: AtomicI32,
+
+    // --- DLL telemetry (offsets 72..104) ---
+    /// Set to `1` by DLL once initialized.
+    pub dll_attached: AtomicU32,
+    /// Bitmask of successfully installed hooks (`HOOK_MASK_*`).
+    pub hooks_installed_mask: AtomicU32,
+    /// Set to `1` once target HWND `WndProc` is subclassed.
+    pub wndproc_subclassed: AtomicU32,
+    /// Pointer width of the attached DLL (`64` or `32`).
+    pub dll_arch_bits: AtomicU32,
+    /// Millisecond timestamp (`GetTickCount64`) updated continuously by DLL watcher.
+    pub hook_heartbeat_ms: AtomicU64,
+    /// Total virtual input events processed by DLL.
+    pub injected_events_count: AtomicU64,
+
+    // --- Ring buffer cursors (offsets 104..128) ---
+    /// Monotonic ring buffer write cursor (host producer).
+    pub ring_write_idx: AtomicU64,
+    /// Monotonic ring buffer read cursor (DLL consumer).
+    pub ring_read_idx: AtomicU64,
+    /// Monotonic event sequence number.
+    pub event_seq: AtomicU64,
+
+    // --- Virtual keyboard state (offsets 128..640) ---
+    /// Virtual key & mouse button states (`0x80` = pressed, `0x01` = toggled).
+    pub key_states: [AtomicU8; 256],
+    /// Reserved for Phase 2 `GetAsyncKeyState` LSB edge-trigger latching (`1` = pressed since poll).
+    pub key_latched: [AtomicU8; 256],
+
+    // --- Fixed-width extension block (offsets 640..768) ---
+    /// Reserved 128-byte extension area (e.g. Phase 2 XInput state) without bumping ABI version.
+    pub ext_reserved: [AtomicU64; 16],
+
+    // --- Lock-free SPSC event ring buffer (offsets 768..4864) ---
+    pub ring: [VirtInputEventSlot; EVENT_RING_CAP],
+}
+
+impl SharedVirtInputState {
+    /// Initializes a freshly created (zeroed) shared-memory region for `target_hwnd`.
+    ///
+    /// Sets `host_generation = 1` and writes `SHM_MAGIC` last with `Release` ordering so a
+    /// concurrent reader sees a fully initialized header once `is_valid()` returns `true`.
+    pub fn init_fresh(&self, target_hwnd: u64, initial_x: i32, initial_y: i32) {
+        self.active.store(0, Ordering::Release);
+        self.detach_requested.store(0, Ordering::Release);
+        self.host_generation.store(1, Ordering::Release);
+        self.dll_generation.store(0, Ordering::Release);
+        self.target_hwnd.store(target_hwnd, Ordering::Release);
+        self.cursor_screen_x.store(initial_x, Ordering::Release);
+        self.cursor_screen_y.store(initial_y, Ordering::Release);
+        self.clip_rect_active.store(0, Ordering::Release);
+        self.reserved_flags.store(0, Ordering::Release);
+        self.clip_rect_left.store(0, Ordering::Release);
+        self.clip_rect_top.store(0, Ordering::Release);
+        self.clip_rect_right.store(0, Ordering::Release);
+        self.clip_rect_bottom.store(0, Ordering::Release);
+        self.dll_attached.store(0, Ordering::Release);
+        self.hooks_installed_mask.store(0, Ordering::Release);
+        self.wndproc_subclassed.store(0, Ordering::Release);
+        self.dll_arch_bits.store(0, Ordering::Release);
+        self.hook_heartbeat_ms.store(0, Ordering::Release);
+        self.injected_events_count.store(0, Ordering::Release);
+        self.ring_write_idx.store(0, Ordering::Release);
+        self.ring_read_idx.store(0, Ordering::Release);
+        self.event_seq.store(0, Ordering::Release);
+        self.clear_all_keys();
+        for ext in &self.ext_reserved {
+            ext.store(0, Ordering::Relaxed);
+        }
+        for slot in &self.ring {
+            slot.seq.store(0, Ordering::Release);
+            slot.kind.store(EVT_NONE, Ordering::Relaxed);
+            slot.flags.store(0, Ordering::Relaxed);
+            slot.arg0.store(0, Ordering::Relaxed);
+            slot.arg1.store(0, Ordering::Relaxed);
+            slot.arg2.store(0, Ordering::Relaxed);
+            slot.arg3.store(0, Ordering::Relaxed);
+            slot.reserved.store(0, Ordering::Relaxed);
+        }
+        self.version.store(SHM_VERSION, Ordering::Release);
+        self.magic.store(SHM_MAGIC, Ordering::Release);
+    }
+
+    /// Re-attaches cleanly to an already-valid shared-memory mapping owned by a live DLL in the
+    /// same target PID without clobbering DLL-side attachment/hook telemetry or ring cursors.
+    ///
+    /// Returns the newly bumped `host_generation` that the DLL must acknowledge via
+    /// `dll_generation`.
+    pub fn prepare_reattach(&self, target_hwnd: u64, initial_x: i32, initial_y: i32) -> u64 {
+        self.detach_requested.store(0, Ordering::Release);
+        self.clear_all_keys();
+        self.clip_rect_active.store(0, Ordering::Release);
+        self.target_hwnd.store(target_hwnd, Ordering::Release);
+        self.cursor_screen_x.store(initial_x, Ordering::Release);
+        self.cursor_screen_y.store(initial_y, Ordering::Release);
+        self.active.store(1, Ordering::Release);
+        self.host_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Returns `true` iff `magic == SHM_MAGIC` and `version == SHM_VERSION`.
+    pub fn is_valid(&self) -> bool {
+        self.magic.load(Ordering::Acquire) == SHM_MAGIC
+            && self.version.load(Ordering::Acquire) == SHM_VERSION
+    }
+
+    /// Clears all virtual key states and edge-latch bits.
+    pub fn clear_all_keys(&self) {
+        for slot in &self.key_states {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for latch in &self.key_latched {
+            latch.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Updates a single virtual key state (`0x80` = pressed, `0x01` = toggled).
+    pub fn set_key_down(&self, vk: usize, down: bool) {
+        if vk >= 256 {
+            return;
+        }
+        if down {
+            let prev = self.key_states[vk].load(Ordering::Relaxed);
+            let toggled = (prev & 0x01) ^ 0x01;
+            self.key_states[vk].store(0x80 | toggled, Ordering::Release);
+            self.key_latched[vk].store(1, Ordering::Release);
+        } else {
+            let prev = self.key_states[vk].load(Ordering::Relaxed);
+            self.key_states[vk].store(prev & 0x01, Ordering::Release);
+        }
+    }
+
+    /// Consumes the edge-trigger latch bit for `vk` (Win32 `GetAsyncKeyState` LSB `0x0001`
+    /// semantics: returns `true` at most once per key press), including L/R modifier aliasing.
+    pub fn consume_key_latched(&self, vk: i32) -> bool {
+        if !(0..256).contains(&vk) {
+            return false;
+        }
+        let u = vk as usize;
+        let direct = self.key_latched[u].swap(0, Ordering::AcqRel) != 0;
+        let mapped = match u {
+            0xA0 | 0xA1 => self.key_latched[0x10].swap(0, Ordering::AcqRel) != 0,
+            0xA2 | 0xA3 => self.key_latched[0x11].swap(0, Ordering::AcqRel) != 0,
+            0xA4 | 0xA5 => self.key_latched[0x12].swap(0, Ordering::AcqRel) != 0,
+            0x10 => {
+                let l = self.key_latched[0xA0].swap(0, Ordering::AcqRel) != 0;
+                let r = self.key_latched[0xA1].swap(0, Ordering::AcqRel) != 0;
+                l || r
+            }
+            0x11 => {
+                let l = self.key_latched[0xA2].swap(0, Ordering::AcqRel) != 0;
+                let r = self.key_latched[0xA3].swap(0, Ordering::AcqRel) != 0;
+                l || r
+            }
+            0x12 => {
+                let l = self.key_latched[0xA4].swap(0, Ordering::AcqRel) != 0;
+                let r = self.key_latched[0xA5].swap(0, Ordering::AcqRel) != 0;
+                l || r
+            }
+            _ => false,
+        };
+        direct || mapped
+    }
+
+    /// Reads virtual key state (`0x80` bit = down, `0x01` bit = toggled), mapping left/right
+    /// modifier VKs (`VK_LSHIFT`/`VK_RSHIFT`, etc.) onto generic modifiers as well.
+    pub fn read_key_state(&self, vk: i32) -> u8 {
+        if !(0..256).contains(&vk) {
+            return 0;
+        }
+        let u = vk as usize;
+        let direct = self.key_states[u].load(Ordering::Acquire);
+        let mapped = match u {
+            0xA0 | 0xA1 => self.key_states[0x10].load(Ordering::Acquire), // L/R SHIFT -> VK_SHIFT
+            0xA2 | 0xA3 => self.key_states[0x11].load(Ordering::Acquire), // L/R CTRL -> VK_CONTROL
+            0xA4 | 0xA5 => self.key_states[0x12].load(Ordering::Acquire), // L/R ALT -> VK_MENU
+            0x10 => {
+                self.key_states[0xA0].load(Ordering::Acquire)
+                    | self.key_states[0xA1].load(Ordering::Acquire)
+            }
+            0x11 => {
+                self.key_states[0xA2].load(Ordering::Acquire)
+                    | self.key_states[0xA3].load(Ordering::Acquire)
+            }
+            0x12 => {
+                self.key_states[0xA4].load(Ordering::Acquire)
+                    | self.key_states[0xA5].load(Ordering::Acquire)
+            }
+            _ => 0,
+        };
+        direct | mapped
+    }
+
+    /// Enqueues an event into the lock-free SPSC ring buffer (host producer).
+    /// Returns `true` if written, `false` if the ring is full.
+    pub fn push_event(&self, evt: VirtInputEvent) -> bool {
+        let w = self.ring_write_idx.load(Ordering::Relaxed);
+        let r = self.ring_read_idx.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= EVENT_RING_CAP as u64 {
+            return false;
+        }
+        let idx = (w as usize) & (EVENT_RING_CAP - 1);
+        let slot = &self.ring[idx];
+        slot.kind.store(evt.kind, Ordering::Relaxed);
+        slot.flags.store(evt.flags, Ordering::Relaxed);
+        slot.arg0.store(evt.arg0, Ordering::Relaxed);
+        slot.arg1.store(evt.arg1, Ordering::Relaxed);
+        slot.arg2.store(evt.arg2, Ordering::Relaxed);
+        slot.arg3.store(evt.arg3, Ordering::Relaxed);
+        let seq = (self
+            .event_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1) as u32)
+            .max(1);
+        slot.seq.store(seq, Ordering::Release);
+        self.ring_write_idx
+            .store(w.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Pops the next ready event from the ring buffer (DLL consumer).
+    pub fn pop_event(&self) -> Option<VirtInputEvent> {
+        let r = self.ring_read_idx.load(Ordering::Relaxed);
+        let w = self.ring_write_idx.load(Ordering::Acquire);
+        if r == w {
+            return None;
+        }
+        let idx = (r as usize) & (EVENT_RING_CAP - 1);
+        let slot = &self.ring[idx];
+        if slot.seq.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let evt = VirtInputEvent {
+            kind: slot.kind.load(Ordering::Relaxed),
+            flags: slot.flags.load(Ordering::Relaxed),
+            arg0: slot.arg0.load(Ordering::Relaxed),
+            arg1: slot.arg1.load(Ordering::Relaxed),
+            arg2: slot.arg2.load(Ordering::Relaxed),
+            arg3: slot.arg3.load(Ordering::Relaxed),
+        };
+        slot.seq.store(0, Ordering::Release);
+        self.ring_read_idx
+            .store(r.wrapping_add(1), Ordering::Release);
+        Some(evt)
+    }
+
+    /// Returns `true` when at least one unconsumed event is pending in the ring buffer.
+    pub fn has_pending_events(&self) -> bool {
+        let r = self.ring_read_idx.load(Ordering::Acquire);
+        let w = self.ring_write_idx.load(Ordering::Acquire);
+        r != w
+    }
+}
+
+/// Converts a Windows `HWND` (`isize`) into the protocol's fixed-width `u64` representation.
+#[inline]
+pub const fn hwnd_to_u64(hwnd: isize) -> u64 {
+    hwnd as usize as u64
+}
+
+/// Converts a protocol fixed-width `u64` handle back into a native `isize` `HWND`.
+#[inline]
+pub const fn u64_to_hwnd(raw: u64) -> isize {
+    raw as usize as isize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audio::*;
+    use super::*;
+    use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+
+    #[test]
+    fn shared_state_abi_sizes_alignments_and_offsets_are_fixed_width() {
+        assert_eq!(size_of::<VirtInputEventSlot>(), 32);
+        assert_eq!(align_of::<VirtInputEventSlot>(), 4);
+        assert_eq!(offset_of!(VirtInputEventSlot, seq), 0);
+        assert_eq!(offset_of!(VirtInputEventSlot, kind), 4);
+        assert_eq!(offset_of!(VirtInputEventSlot, flags), 8);
+        assert_eq!(offset_of!(VirtInputEventSlot, arg0), 12);
+        assert_eq!(offset_of!(VirtInputEventSlot, arg1), 16);
+        assert_eq!(offset_of!(VirtInputEventSlot, arg2), 20);
+        assert_eq!(offset_of!(VirtInputEventSlot, arg3), 24);
+        assert_eq!(offset_of!(VirtInputEventSlot, reserved), 28);
+
+        assert_eq!(align_of::<SharedVirtInputState>(), 8);
+        assert_eq!(offset_of!(SharedVirtInputState, magic), 0);
+        assert_eq!(offset_of!(SharedVirtInputState, version), 4);
+        assert_eq!(offset_of!(SharedVirtInputState, active), 8);
+        assert_eq!(offset_of!(SharedVirtInputState, detach_requested), 12);
+        assert_eq!(offset_of!(SharedVirtInputState, host_generation), 16);
+        assert_eq!(offset_of!(SharedVirtInputState, dll_generation), 24);
+        assert_eq!(offset_of!(SharedVirtInputState, target_hwnd), 32);
+        assert_eq!(offset_of!(SharedVirtInputState, cursor_screen_x), 40);
+        assert_eq!(offset_of!(SharedVirtInputState, cursor_screen_y), 44);
+        assert_eq!(offset_of!(SharedVirtInputState, clip_rect_active), 48);
+        assert_eq!(offset_of!(SharedVirtInputState, reserved_flags), 52);
+        assert_eq!(offset_of!(SharedVirtInputState, clip_rect_left), 56);
+        assert_eq!(offset_of!(SharedVirtInputState, dll_attached), 72);
+        assert_eq!(offset_of!(SharedVirtInputState, hooks_installed_mask), 76);
+        assert_eq!(offset_of!(SharedVirtInputState, wndproc_subclassed), 80);
+        assert_eq!(offset_of!(SharedVirtInputState, dll_arch_bits), 84);
+        assert_eq!(offset_of!(SharedVirtInputState, hook_heartbeat_ms), 88);
+        assert_eq!(offset_of!(SharedVirtInputState, injected_events_count), 96);
+        assert_eq!(offset_of!(SharedVirtInputState, ring_write_idx), 104);
+        assert_eq!(offset_of!(SharedVirtInputState, ring_read_idx), 112);
+        assert_eq!(offset_of!(SharedVirtInputState, event_seq), 120);
+        assert_eq!(offset_of!(SharedVirtInputState, key_states), 128);
+        assert_eq!(offset_of!(SharedVirtInputState, key_latched), 384);
+        assert_eq!(offset_of!(SharedVirtInputState, ext_reserved), 640);
+        assert_eq!(offset_of!(SharedVirtInputState, ring), 768);
+        assert_eq!(size_of::<SharedVirtInputState>(), 768 + EVENT_RING_CAP * 32);
+
+        assert_eq!(align_of::<AudioTapSharedState>(), 8);
+        assert_eq!(offset_of!(AudioTapSharedState, magic), 0);
+        assert_eq!(offset_of!(AudioTapSharedState, version), 4);
+        assert_eq!(offset_of!(AudioTapSharedState, enabled), 8);
+        assert_eq!(offset_of!(AudioTapSharedState, mute_local_speaker), 12);
+        assert_eq!(offset_of!(AudioTapSharedState, kaud_port), 16);
+        assert_eq!(offset_of!(AudioTapSharedState, active), 20);
+        assert_eq!(offset_of!(AudioTapSharedState, sample_rate), 24);
+        assert_eq!(offset_of!(AudioTapSharedState, channels), 28);
+        assert_eq!(offset_of!(AudioTapSharedState, packets_sent), 32);
+        assert_eq!(offset_of!(AudioTapSharedState, frames_captured), 40);
+        assert_eq!(offset_of!(AudioTapSharedState, silenced_buffers), 48);
+        assert_eq!(size_of::<AudioTapSharedState>(), 56);
+    }
+
+    #[test]
+    fn reattach_preserves_dll_telemetry_and_bumps_host_generation() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: `SharedVirtInputState` consists solely of atomic integers where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1111, 100, 200);
+        assert!(shm.is_valid());
+        assert_eq!(shm.host_generation.load(Ordering::Acquire), 1);
+
+        // Simulate attached DLL state and one queued/popped event
+        shm.dll_attached.store(1, Ordering::Release);
+        shm.hooks_installed_mask.store(0x1FFFF, Ordering::Release);
+        shm.dll_generation.store(1, Ordering::Release);
+        shm.set_key_down(0x41, true);
+        assert!(shm.push_event(VirtInputEvent::new(EVT_KEY_DOWN, 0x41, 0, 0)));
+        assert!(shm.pop_event().is_some());
+
+        // Host detaches then re-attaches to same PID with a new HWND
+        shm.active.store(0, Ordering::Release);
+        shm.detach_requested.store(1, Ordering::Release);
+        let gen2 = shm.prepare_reattach(0x2222, 300, 400);
+        assert_eq!(gen2, 2);
+        assert_eq!(shm.host_generation.load(Ordering::Acquire), 2);
+        assert_eq!(shm.detach_requested.load(Ordering::Acquire), 0);
+        assert_eq!(shm.active.load(Ordering::Acquire), 1);
+        assert_eq!(shm.target_hwnd.load(Ordering::Acquire), 0x2222);
+        assert_eq!(shm.cursor_screen_x.load(Ordering::Acquire), 300);
+        assert_eq!(shm.cursor_screen_y.load(Ordering::Acquire), 400);
+        assert_eq!(shm.read_key_state(0x41), 0);
+        // Critical: DLL-owned flags and ring cursors must remain intact across re-attach!
+        assert_eq!(shm.dll_attached.load(Ordering::Acquire), 1);
+        assert_eq!(shm.hooks_installed_mask.load(Ordering::Acquire), 0x1FFFF);
+        assert_eq!(shm.ring_write_idx.load(Ordering::Acquire), 1);
+        assert_eq!(shm.ring_read_idx.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn ring_buffer_fifo_and_normalized_q16_roundtrip() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero bit pattern is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0xABCD, 0, 0);
+
+        let e1 = VirtInputEvent::with_flags(
+            EVT_MOUSE_MOVE,
+            EVT_FLAG_COORD_NORMALIZED_Q16,
+            encode_normalized_q16(0.5),
+            encode_normalized_q16(0.25),
+            0,
+        );
+        let e2 = VirtInputEvent::new(EVT_MOUSE_DOWN, 10, 20, BTN_LEFT);
+        assert!(shm.push_event(e1));
+        assert!(shm.push_event(e2));
+        assert!(shm.has_pending_events());
+        assert_eq!(shm.pop_event(), Some(e1));
+        assert_eq!(shm.pop_event(), Some(e2));
+        assert_eq!(shm.pop_event(), None);
+        assert!(!shm.has_pending_events());
+
+        assert_eq!(decode_normalized_q16(encode_normalized_q16(0.0), 1000), 0);
+        assert_eq!(decode_normalized_q16(encode_normalized_q16(0.5), 1000), 500);
+        assert_eq!(
+            decode_normalized_q16(encode_normalized_q16(1.0), 1000),
+            1000
+        );
+        assert_eq!(shm_name_for_pid(42), "Local\\VirtInput_42");
+        assert_eq!(event_name_for_pid(42), "Local\\VirtInputEvt_42");
+        assert_eq!(audio_shm_name_for_pid(42), "Local\\VirtInputAudio_42");
+        assert_eq!(shm_name_with_prefix("Custom", 7), "Local\\Custom_7");
+    }
+
+    #[test]
+    fn audio_tap_shared_state_lifecycle() {
+        let mut mem = MaybeUninit::<AudioTapSharedState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero bit pattern is valid.
+        let aud = unsafe { mem.assume_init_mut() };
+        aud.init_fresh(true, true, 0);
+        assert!(aud.is_valid());
+        assert_eq!(aud.enabled.load(Ordering::Acquire), 1);
+        assert_eq!(aud.mute_local_speaker.load(Ordering::Acquire), 1);
+        assert_eq!(
+            aud.kaud_port.load(Ordering::Acquire),
+            u32::from(KAUD_DEFAULT_PORT)
+        );
+
+        aud.configure(true, false, 4567);
+        assert_eq!(aud.mute_local_speaker.load(Ordering::Acquire), 0);
+        assert_eq!(aud.kaud_port.load(Ordering::Acquire), 4567);
+
+        aud.disable();
+        assert_eq!(aud.enabled.load(Ordering::Acquire), 0);
+        assert_eq!(aud.mute_local_speaker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn key_latch_consumes_once_per_press_and_aliases_modifiers() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        assert!(!shm.consume_key_latched(0x41));
+        shm.set_key_down(0x41, true);
+        assert!(shm.consume_key_latched(0x41));
+        assert!(!shm.consume_key_latched(0x41));
+
+        // Release does not re-latch; pressing again re-latches
+        shm.set_key_down(0x41, false);
+        assert!(!shm.consume_key_latched(0x41));
+        shm.set_key_down(0x41, true);
+        shm.set_key_down(0x41, false);
+        assert!(shm.consume_key_latched(0x41));
+        assert!(!shm.consume_key_latched(0x41));
+
+        // Modifier alias: RSHIFT (0xA1) latches VK_SHIFT (0x10)
+        shm.set_key_down(0xA1, true);
+        assert!(shm.consume_key_latched(0x10));
+        assert!(!shm.consume_key_latched(0xA1));
+    }
+
+    #[test]
+    fn gamepad_4_slots_pack_unpack_boundaries_and_vibration_roundtrip() {
+        let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+        // SAFETY: All fields are atomics where all-zero is valid.
+        let shm = unsafe { mem.assume_init_mut() };
+        shm.init_fresh(0x1234, 0, 0);
+
+        for i in 0..XUSER_MAX_COUNT {
+            assert!(!shm.is_gamepad_connected(i));
+            assert_eq!(shm.read_gamepad_state(i), None);
+        }
+        assert_eq!(shm.read_gamepad_state(4), None);
+
+        let extreme_min = GamepadState {
+            buttons: GAMEPAD_BTN_A | GAMEPAD_BTN_GUIDE | GAMEPAD_BTN_DPAD_UP,
+            left_trigger: 0,
+            right_trigger: 255,
+            thumb_lx: i16::MIN,
+            thumb_ly: i16::MAX,
+            thumb_rx: -12345,
+            thumb_ry: 23456,
+        };
+        let extreme_max = GamepadState {
+            buttons: 0xFFFF,
+            left_trigger: 255,
+            right_trigger: 128,
+            thumb_lx: i16::MAX,
+            thumb_ly: i16::MIN,
+            thumb_rx: i16::MIN,
+            thumb_ry: i16::MAX,
+        };
+
+        shm.set_gamepad_state(0, extreme_min);
+        shm.set_gamepad_state(3, extreme_max);
+        assert!(shm.is_gamepad_connected(0));
+        assert!(!shm.is_gamepad_connected(1));
+        assert!(!shm.is_gamepad_connected(2));
+        assert!(shm.is_gamepad_connected(3));
+
+        let (p0, s0) = shm.read_gamepad_state(0).expect("slot 0 connected");
+        let (p3, s3) = shm.read_gamepad_state(3).expect("slot 3 connected");
+        assert!(p0 >= 1 && p3 >= 1);
+        assert_eq!(s0, extreme_min);
+        assert_eq!(s3, extreme_max);
+
+        // Vibration feedback write & read
+        shm.write_gamepad_vibration(0, 45000, 12345);
+        let vib0 = shm.read_gamepad_vibration(0);
+        assert_eq!(vib0.left_motor_speed, 45000);
+        assert_eq!(vib0.right_motor_speed, 12345);
+        assert_eq!(vib0.seq, 1);
+        assert_eq!(shm.read_gamepad_vibration(3), GamepadVibration::default());
+
+        // Neutral reset preserves connection state
+        shm.reset_all_gamepads_neutral();
+        let (p0_after, s0_after) = shm.read_gamepad_state(0).expect("still connected");
+        assert!(p0_after > p0);
+        assert_eq!(s0_after, GamepadState::neutral());
+
+        // Disconnect clears connection state cleanly
+        shm.set_gamepad_connected(0, false);
+        assert_eq!(shm.read_gamepad_state(0), None);
+        assert!(shm.is_gamepad_connected(3));
+        shm.disconnect_all_gamepads();
+        assert_eq!(shm.read_gamepad_state(3), None);
+    }
+}

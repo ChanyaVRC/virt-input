@@ -1,0 +1,11 @@
+[package]
+name = "virt-input-protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Fixed-width shared-memory IPC protocol and optional KAUD audio tap wire contract for isolated virtual input"
+
+[lib]
+name = "virt_input_protocol"
+crate-type = ["rlib"]
