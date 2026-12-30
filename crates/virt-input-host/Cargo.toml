@@ -1,0 +1,16 @@
+[package]
+name = "virt-input-host"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Generic multi-session host controller, anti-cheat guard, and DLL injector for isolated virtual input"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+thiserror = "2"
+virt-input-protocol = { path = "../virt-input-protocol" }
+serde = { version = "1", features = ["derive"], optional = true }
