@@ -339,3 +339,107 @@ fn cli_oneshot_click_e2e() {
     let t_status = target.wait_exit();
     assert!(t_status.success(), "target exited with {t_status}");
 }
+
+#[test]
+fn cli_jsonl_session_piped_batch_drains_before_quit_and_eof() {
+    let mut target = TargetProcess::spawn("hidden_cli_target_child", CHILD_ENV_KEY);
+    let dll_path = find_matching_hook_dll();
+    let cli_bin = env!("CARGO_BIN_EXE_virt-input-cli");
+    let pid = target.pid.to_string();
+    let hwnd = target.hwnd.to_string();
+    let dll = dll_path.to_str().expect("utf8 dll path");
+
+    let run_piped = |stdin_payload: &str| -> Vec<Value> {
+        let mut child = Command::new(cli_bin)
+            .args([
+                "session",
+                "--pid",
+                &pid,
+                "--hwnd",
+                &hwnd,
+                "--dll",
+                dll,
+                "--policy",
+                "target-only",
+                "--timing",
+                "instant",
+                "--coord",
+                "client",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn virt-input-cli session");
+        {
+            let mut stdin = child.stdin.take().expect("cli stdin");
+            stdin
+                .write_all(stdin_payload.as_bytes())
+                .expect("write piped JSONL batch");
+        }
+        let output = child.wait_with_output().expect("wait virt-input-cli");
+        assert!(
+            output.status.success(),
+            "piped session failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad JSON '{l}': {e}")))
+            .collect()
+    };
+
+    // 1. Piped `text` + `quit` under `--timing instant` drains before flipping `active = 0`.
+    let replies1 = run_piped(concat!(
+        r#"{"cmd":"text","text":"PIPE1"}"#,
+        "\n",
+        r#"{"cmd":"quit"}"#,
+        "\n",
+    ));
+    assert_eq!(replies1.len(), 3, "replies1: {replies1:?}");
+    assert_eq!(replies1[0]["event"], Value::String("attached".to_string()));
+    assert_eq!(replies1[1]["ok"], Value::Bool(true));
+    assert_eq!(replies1[2]["event"], Value::String("quit".to_string()));
+    assert_eq!(
+        target.wait_for_text("PIPE1", Duration::from_secs(3)),
+        "PIPE1",
+        "piped text+quit missed chars; observed={:?}",
+        target.observed
+    );
+
+    // 2. Piped `text` + `detach` under `--timing instant` drains before flipping `active = 0`.
+    target.observed.clear();
+    let replies2 = run_piped(concat!(
+        r#"{"cmd":"text","text":"PIPE2"}"#,
+        "\n",
+        r#"{"cmd":"detach"}"#,
+        "\n",
+    ));
+    assert_eq!(replies2.len(), 3, "replies2: {replies2:?}");
+    assert_eq!(replies2[1]["ok"], Value::Bool(true));
+    assert_eq!(replies2[2]["event"], Value::String("detached".to_string()));
+    assert_eq!(
+        target.wait_for_text("PIPE2", Duration::from_secs(3)),
+        "PIPE2",
+        "piped text+detach missed chars; observed={:?}",
+        target.observed
+    );
+
+    // 3. Piped `text` + immediate stdin EOF under `--timing instant` drains before detach.
+    target.observed.clear();
+    let replies3 = run_piped(concat!(r#"{"cmd":"text","text":"PIPE3"}"#, "\n"));
+    assert_eq!(replies3.len(), 2, "replies3: {replies3:?}");
+    assert_eq!(replies3[1]["ok"], Value::Bool(true));
+    assert_eq!(
+        target.wait_for_text("PIPE3", Duration::from_secs(3)),
+        "PIPE3",
+        "piped text+EOF missed chars; observed={:?}",
+        target.observed
+    );
+
+    let t_status = target.wait_exit();
+    assert!(t_status.success(), "target exited with {t_status}");
+}

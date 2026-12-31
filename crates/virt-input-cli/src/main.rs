@@ -519,10 +519,12 @@ fn handle_session_command(session: &VirtInputSession, cmd: SessionCommand) -> (V
         SessionCommand::ReleaseAll => unit_reply(session.release_all()),
         SessionCommand::Status => (json!({"ok": true, "status": session.status()}), false),
         SessionCommand::Detach => {
+            let _ = session.wait_ring_drained(ONESHOT_DRAIN_TIMEOUT);
             let _ = session.detach_now();
             (json!({"ok": true, "event": "detached"}), true)
         }
         SessionCommand::Quit => {
+            let _ = session.wait_ring_drained(ONESHOT_DRAIN_TIMEOUT);
             let _ = session.detach_now();
             (json!({"ok": true, "event": "quit"}), true)
         }
@@ -678,6 +680,7 @@ fn run_session(target: &TargetArgs) -> ExitCode {
     let code = run_session_loop(&mut reader, &mut writer, MAX_LINE_BYTES, |cmd| {
         handle_session_command(&session, cmd)
     });
+    let _ = session.wait_ring_drained(ONESHOT_DRAIN_TIMEOUT);
     session.detach();
     code
 }
