@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Generic isolated virtual input hook DLL for Windows (opt-in WASAPI KAUD audio tap feature)"
 
 [lib]
