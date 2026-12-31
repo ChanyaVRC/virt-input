@@ -37,8 +37,8 @@ cargo build --release -p virt-input-cli -p virt-input-capi
 ```
 
 ### DLL Resolution Order (`virt-input-host`)
-- **64-bit targets**: `AttachConfig::dll_path` -> `VIRT_INPUT_HOOK_DLL` / `VIRT_INPUT_DLL` -> executable ancestor directories (`virt_input_hook.dll`) -> `target/{release,debug}/virt_input_hook.dll`.
-- **32-bit WoW64 targets**: `AttachConfig::dll_path_x86` (or `dll_path` if PE32) -> `VIRT_INPUT_HOOK_DLL_X86` / `VIRT_INPUT_DLL_X86` -> executable ancestor directories (`virt_input_hook_x86.dll`, `i686-pc-windows-msvc/{release,debug}/virt_input_hook.dll`) -> `target/i686-pc-windows-msvc/{release,debug}/virt_input_hook.dll`.
+- **64-bit targets**: `AttachConfig::dll_path` -> `VIRT_INPUT_HOOK_DLL` / `VIRT_INPUT_DLL` -> `exe_dir/virt_input_hook.dll` (and `exe_dir/../virt_input_hook.dll` only when `exe_dir` is Cargo's `deps/` or `examples/`). Debug builds only (`#[cfg(debug_assertions)]`) also fall back to CWD `target/{release,debug}/virt_input_hook.dll`.
+- **32-bit WoW64 targets**: `AttachConfig::dll_path_x86` (or `dll_path` if PE32) -> `VIRT_INPUT_HOOK_DLL_X86` / `VIRT_INPUT_DLL_X86` -> `exe_dir/virt_input_hook_x86.dll` (and `exe_dir/../virt_input_hook_x86.dll` only for Cargo `deps/` or `examples/`) -> `<target_dir>/i686-pc-windows-msvc/release/virt_input_hook.dll` when run from a Cargo `release/` or `debug/` profile directory. Debug builds only (`#[cfg(debug_assertions)]`) also check `<target_dir>/i686-pc-windows-msvc/debug/virt_input_hook.dll`, CWD `target/i686-pc-windows-msvc/{release,debug}/virt_input_hook.dll`, and CWD `target/{release,debug}/virt_input_hook_x86.dll`.
 
 ---
 
