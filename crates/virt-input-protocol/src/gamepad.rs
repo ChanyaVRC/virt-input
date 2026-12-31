@@ -32,6 +32,10 @@ const HEADER_CONNECTED_BIT: u64 = 1u64 << 32;
 const WORDS_PER_USER: usize = 4;
 const MAX_FAST_SPINS: u32 = 64;
 const MAX_YIELD_SPINS: u32 = 512;
+// shortcut: assumes a live writer finishes 2 atomic stores within 500ms; upgrade only if cross-process OS mutex is ever needed
+#[cfg(not(test))]
+const STALE_ODD_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
 const STALE_ODD_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[inline]
