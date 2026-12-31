@@ -6,7 +6,7 @@
 
 use crate::win32;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -162,7 +162,7 @@ pub fn match_anticheat_name(raw: &str) -> Option<&'static str> {
 /// Breadth-first scans `dir` up to `max_depth` (bounded to [`MAX_DIR_SCAN_ENTRIES`] entries) for
 /// any anti-cheat file or folder trace so root-level indicators are always inspected before deep
 /// asset trees can exhaust the entry budget.
-pub fn scan_dir_for_anticheat(dir: &Path, max_depth: usize) -> Option<AntiCheatFinding> {
+pub(crate) fn scan_dir_for_anticheat(dir: &Path, max_depth: usize) -> Option<AntiCheatFinding> {
     let mut remaining = MAX_DIR_SCAN_ENTRIES;
     let mut queue = VecDeque::new();
     queue.push_back((dir.to_path_buf(), 0usize));
@@ -240,7 +240,7 @@ pub fn evaluate_anticheat_probes(
 }
 
 /// Pure, testable evaluator across all probe inputs respecting `policy`.
-pub fn evaluate_anticheat_probes_with_policy(
+pub(crate) fn evaluate_anticheat_probes_with_policy(
     policy: &AntiCheatPolicy,
     target_dir: Option<&Path>,
     running_procs: &[String],
@@ -317,22 +317,4 @@ pub(crate) fn check_anticheat_target_only(
         return Err(found);
     }
     Ok(())
-}
-
-/// Runs the live OS anti-cheat guard for `exe_path` and `pid` under `policy`, short-circuiting
-/// fastest-first (`exe_path` filename -> services -> processes -> modules -> bounded dir walk)
-/// and failing closed on snapshot/SCM errors.
-pub fn check_anticheat_guard(
-    policy: &AntiCheatPolicy,
-    exe_path: Option<&Path>,
-    pid: u32,
-) -> Result<(), AntiCheatFinding> {
-    if matches!(policy, AntiCheatPolicy::Disabled) {
-        return Ok(());
-    }
-    check_anticheat_pre_open(policy, exe_path)?;
-    let resolved_exe = exe_path
-        .map(PathBuf::from)
-        .or_else(|| win32::query_process_image_path(pid));
-    check_anticheat_target_only(policy, resolved_exe.as_deref(), pid)
 }

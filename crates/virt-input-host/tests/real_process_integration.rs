@@ -380,6 +380,50 @@ mod hidden_child {
         )
     }
 
+    unsafe extern "system" fn secondary_wndproc(
+        hwnd: HWND,
+        msg: UINT,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let cx = (lparam & 0xFFFF) as u16 as i16 as i32;
+                let cy = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // SAFETY: Calling standard Win32 query APIs (intercepted by injected hook DLL).
+                let fg_eq = i32::from(unsafe { GetForegroundWindow() } == hwnd);
+                let lbtn = i32::from((unsafe { GetAsyncKeyState(0x01) } as u16 & 0x8000) != 0);
+                emit_line(&format!(
+                    "EVT WND_B LBUTTONDOWN cx={cx} cy={cy} fg={fg_eq} lbtn={lbtn}"
+                ));
+                0
+            }
+            WM_CHAR => {
+                let unit = (wparam & 0xFFFF) as u16;
+                emit_line(&format!("EVT WND_B CHAR unit=0x{unit:04X}"));
+                0
+            }
+            WM_KEYDOWN => {
+                let vk = wparam as u32;
+                // SAFETY: Standard Win32 queries intercepted by injected hook DLL.
+                let fg_eq = i32::from(unsafe { GetForegroundWindow() } == hwnd);
+                let raw_ks = unsafe { GetAsyncKeyState(vk as i32) } as u16;
+                let down = i32::from((raw_ks & 0x8000) != 0);
+                emit_line(&format!(
+                    "EVT WND_B KEYDOWN vk={vk} fg={fg_eq} async={down}"
+                ));
+                0
+            }
+            WM_KEYUP => {
+                let vk = wparam as u32;
+                emit_line(&format!("EVT WND_B KEYUP vk={vk}"));
+                0
+            }
+            // SAFETY: Standard default WndProc.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
     unsafe extern "system" fn child_ctrl_wndproc(
         hwnd: HWND,
         msg: UINT,
@@ -865,8 +909,10 @@ mod hidden_child {
 
     pub fn run_hidden_window_loop() {
         let parent_class: Vec<u16> = "VirtInputHiddenTestWnd\0".encode_utf16().collect();
+        let secondary_class: Vec<u16> = "VirtInputHiddenTestWndB\0".encode_utf16().collect();
         let child_class: Vec<u16> = "VirtInputHiddenChildCtrl\0".encode_utf16().collect();
         let title: Vec<u16> = "VirtInputHiddenTarget\0".encode_utf16().collect();
+        let title_b: Vec<u16> = "VirtInputHiddenTargetB\0".encode_utf16().collect();
         let child_title: Vec<u16> = "ChildCtrl\0".encode_utf16().collect();
         // SAFETY: Querying current module instance handle.
         let h_inst = unsafe { GetModuleHandleW(null()) };
@@ -883,6 +929,18 @@ mod hidden_child {
             lpsz_menu_name: null(),
             lpsz_class_name: parent_class.as_ptr(),
         };
+        let wc_secondary = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfn_wnd_proc: secondary_wndproc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: null(),
+            lpsz_class_name: secondary_class.as_ptr(),
+        };
         let wc_child = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfn_wnd_proc: child_ctrl_wndproc,
@@ -898,6 +956,7 @@ mod hidden_child {
         // SAFETY: Registering local window classes.
         unsafe {
             RegisterClassW(&wc_parent);
+            RegisterClassW(&wc_secondary);
             RegisterClassW(&wc_child);
         }
 
@@ -921,6 +980,26 @@ mod hidden_child {
         };
         assert_ne!(hwnd, 0, "failed to create hidden Win32 target window");
         TARGET_HWND.store(hwnd, Ordering::Release);
+
+        // Second distinct top-level hidden popup window for multi-HWND `retarget_hwnd` testing.
+        // SAFETY: Standard `CreateWindowExW` call with valid NUL-terminated class/title strings.
+        let hwnd_b = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                secondary_class.as_ptr(),
+                title_b.as_ptr(),
+                WS_POPUP,
+                WINDOW_ORIGIN_X + 700,
+                WINDOW_ORIGIN_Y,
+                640,
+                480,
+                0,
+                0,
+                h_inst,
+                null_mut(),
+            )
+        };
+        assert_ne!(hwnd_b, 0, "failed to create second hidden Win32 window");
 
         // Child control positioned at parent client (400, 260, 200x120), also strictly hidden.
         // SAFETY: Creating child window owned by `hwnd`.
@@ -1026,7 +1105,9 @@ mod hidden_child {
 
         // SAFETY: `GetCurrentProcessId` is always safe.
         let pid = unsafe { GetCurrentProcessId() };
-        emit_line(&format!("READY pid={pid} hwnd={hwnd} child={child_hwnd}"));
+        emit_line(&format!(
+            "READY pid={pid} hwnd={hwnd} hwnd_b={hwnd_b} child={child_hwnd}"
+        ));
 
         // SAFETY: Standard Win32 message loop.
         let mut msg: MSG = unsafe { zeroed() };
@@ -1056,6 +1137,7 @@ struct HiddenTargetProcess {
     child: Child,
     pid: u32,
     hwnd: isize,
+    hwnd_b: isize,
     lines_rx: mpsc::Receiver<String>,
     observed: Vec<String>,
 }
@@ -1085,6 +1167,7 @@ impl HiddenTargetProcess {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut pid = 0u32;
         let mut hwnd = 0isize;
+        let mut hwnd_b = 0isize;
         while Instant::now() < deadline {
             if let Ok(line) = rx.recv_timeout(Duration::from_millis(50))
                 && let Some(rest) = line.strip_prefix("READY ")
@@ -1094,20 +1177,23 @@ impl HiddenTargetProcess {
                         pid = v.parse().expect("parse pid");
                     } else if let Some(v) = tok.strip_prefix("hwnd=") {
                         hwnd = v.parse().expect("parse hwnd");
+                    } else if let Some(v) = tok.strip_prefix("hwnd_b=") {
+                        hwnd_b = v.parse().expect("parse hwnd_b");
                     }
                 }
                 break;
             }
         }
         assert!(
-            pid != 0 && hwnd != 0,
-            "hidden target failed to report READY"
+            pid != 0 && hwnd != 0 && hwnd_b != 0 && hwnd_b != hwnd,
+            "hidden target failed to report READY with two distinct HWNDs"
         );
 
         Self {
             child,
             pid,
             hwnd,
+            hwnd_b,
             lines_rx: rx,
             observed: Vec::new(),
         }
@@ -1370,12 +1456,134 @@ fn real_process_duplicate_attach_detach_now_and_retarget_hwnd() {
     );
     assert_eq!(sess1.hwnd(), target.hwnd);
 
-    // Valid same-PID retarget succeeds and drains cleanly.
+    // Distinct two-HWND retargeting: send events to `hwnd_a` (including a 0ms-sleep `EVT_CHAR`
+    // immediately before `retarget_hwnd(hwnd_b)` to verify FIFO ring ordering), switch to `hwnd_b`,
+    // send distinct events to `hwnd_b`, and assert strict per-window delivery with zero leakage.
+    assert_ne!(target.hwnd_b, 0);
+    assert_ne!(target.hwnd_b, target.hwnd);
+    target.clear_observed();
+
+    // Also verify `send_mouse_click_with_modifiers` counts happy-path modifier `EVT_KEY_UP` in
+    // `events_sent` (1 mod down + move + down + up + 1 mod up = 5 events).
+    let sent_before_click = sess1.events_sent();
+    sess1
+        .send_mouse_click_with_modifiers(111, 77, MouseButton::Left, &[0x11])
+        .expect("hwnd_a click with modifier");
+    assert_eq!(
+        sess1.events_sent(),
+        sent_before_click + 5,
+        "send_mouse_click_with_modifiers must count happy-path modifier EVT_KEY_UP"
+    );
+    sess1
+        .send_text_unicode("A")
+        .expect("hwnd_a pre-retarget char A");
+    sess1
+        .retarget_hwnd(target.hwnd_b)
+        .expect("retarget to distinct same-PID hwnd_b must succeed");
+    assert_eq!(sess1.hwnd(), target.hwnd_b);
+    assert!(sess1.is_active_for(target.hwnd_b));
+    assert!(!sess1.is_active_for(target.hwnd));
+
+    sess1
+        .send_text_unicode("B")
+        .expect("hwnd_b post-retarget char B");
+    sess1
+        .send_mouse_click(222, 133, MouseButton::Left)
+        .expect("hwnd_b click");
+    assert!(
+        sess1.wait_ring_drained(Duration::from_secs(2)),
+        "ring must drain cleanly across two-HWND retarget"
+    );
+    assert_eq!(
+        sess1.status().hwnd,
+        Some(target.hwnd_b),
+        "DLL shm.target_hwnd must reflect hwnd_b after EVT_RETARGET_HWND drains"
+    );
+
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| {
+                l.contains("EVT LBUTTONDOWN cx=111 cy=77 fg=1") && l.contains("lbtn=1")
+            })
+            .is_some(),
+        "hwnd_a missed its pre-retarget click; observed={:?}",
+        target.observed
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| l == "EVT KEYUP vk=17")
+            .is_some(),
+        "hwnd_a missed modifier KEYUP; observed={:?}",
+        target.observed
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| l == "EVT CHAR unit=0x0041")
+            .is_some(),
+        "hwnd_a missed pre-retarget char A; observed={:?}",
+        target.observed
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| l
+                == "EVT WND_B CHAR unit=0x0042")
+            .is_some(),
+        "hwnd_b missed post-retarget char B; observed={:?}",
+        target.observed
+    );
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| {
+                l == "EVT WND_B LBUTTONDOWN cx=222 cy=133 fg=1 lbtn=1"
+            })
+            .is_some(),
+        "hwnd_b missed post-retarget click; observed={:?}",
+        target.observed
+    );
+    target.drain_observed();
+    assert!(
+        !target
+            .observed
+            .iter()
+            .any(|l| l == "EVT CHAR unit=0x0042" || l.contains("EVT LBUTTONDOWN cx=222 cy=133")),
+        "hwnd_b events leaked to hwnd_a: {:?}",
+        target.observed
+    );
+    assert!(
+        !target.observed.iter().any(|l| {
+            l == "EVT WND_B CHAR unit=0x0041" || l.contains("EVT WND_B LBUTTONDOWN cx=111 cy=77")
+        }),
+        "hwnd_a pre-retarget events leaked to hwnd_b: {:?}",
+        target.observed
+    );
+
+    // Round-trip retarget back to `hwnd_a` and verify delivery returns strictly to `hwnd_a`.
+    target.clear_observed();
     sess1
         .retarget_hwnd(target.hwnd)
-        .expect("retarget to valid same-PID HWND must succeed");
+        .expect("round-trip retarget back to hwnd_a must succeed");
     assert_eq!(sess1.hwnd(), target.hwnd);
+    sess1
+        .send_text_unicode("C")
+        .expect("hwnd_a post-return char C");
     assert!(sess1.wait_ring_drained(Duration::from_secs(2)));
+    assert_eq!(sess1.status().hwnd, Some(target.hwnd));
+    assert!(
+        target
+            .wait_for_event(Duration::from_secs(3), |l| l == "EVT CHAR unit=0x0043")
+            .is_some(),
+        "hwnd_a missed char C after round-trip retarget; observed={:?}",
+        target.observed
+    );
+    target.drain_observed();
+    assert!(
+        !target
+            .observed
+            .iter()
+            .any(|l| l == "EVT WND_B CHAR unit=0x0043"),
+        "hwnd_a char C leaked to hwnd_b: {:?}",
+        target.observed
+    );
 
     // Deactivated retarget must fail with `Inactive` without mutating state.
     sess1.deactivate();
@@ -2097,6 +2305,7 @@ fn real_process_tier2b_wow64_32bit_target_e2e() {
         child,
         pid,
         hwnd,
+        hwnd_b: 0,
         lines_rx: rx,
         observed: Vec::new(),
     };

@@ -16,13 +16,9 @@ pub use config::{
 };
 pub use error::VirtInputError;
 pub use guard::{
-    AntiCheatFinding, AntiCheatPolicy, check_anticheat_guard, evaluate_anticheat_probes,
-    evaluate_anticheat_probes_with_policy, match_anticheat_name, scan_dir_for_anticheat,
+    AntiCheatFinding, AntiCheatPolicy, evaluate_anticheat_probes, match_anticheat_name,
 };
-pub use session::{
-    VirtInputSession, build_mouse_click_sequence, build_mouse_drag_sequence,
-    encode_unicode_text_events,
-};
+pub use session::{VirtInputSession, build_mouse_click_sequence, build_mouse_drag_sequence};
 pub use virt_input_protocol as protocol;
 pub use virt_input_protocol::{
     GAMEPAD_BTN_A, GAMEPAD_BTN_B, GAMEPAD_BTN_BACK, GAMEPAD_BTN_DPAD_DOWN, GAMEPAD_BTN_DPAD_LEFT,
@@ -30,9 +26,7 @@ pub use virt_input_protocol::{
     GAMEPAD_BTN_LEFT_THUMB, GAMEPAD_BTN_RIGHT_SHOULDER, GAMEPAD_BTN_RIGHT_THUMB, GAMEPAD_BTN_START,
     GAMEPAD_BTN_X, GAMEPAD_BTN_Y, GamepadState, GamepadVibration, XUSER_MAX_COUNT,
 };
-pub use win32::{
-    detect_process_arch, resolve_dll_path, resolve_dll_path_for_arch, resolve_dll_path_x86,
-};
+pub use win32::{detect_process_arch, resolve_dll_path, resolve_dll_path_x86};
 
 #[cfg(test)]
 mod tests {
@@ -101,21 +95,32 @@ mod tests {
             );
         }
 
-        // Bare exe_path (no parent directory) must match directly before walking parent().
-        let bare_err = check_anticheat_guard(
-            &AntiCheatPolicy::TargetOnly,
-            Some(Path::new("start_protected_game.exe")),
-            0,
-        )
-        .expect_err("bare anti-cheat exe_path must be blocked");
-        assert_eq!(bare_err.source, "target_exe");
-        assert_eq!(bare_err.indicator, "EasyAntiCheat");
+        // Bare exe_path (no parent directory) must match directly before walking parent() or
+        // opening/enumerating target modules in both pre-open and target-only guard checks.
+        let bare_path = Path::new("start_protected_game.exe");
+        let pre_err =
+            guard::check_anticheat_pre_open(&AntiCheatPolicy::TargetOnly, Some(bare_path))
+                .expect_err("bare anti-cheat exe_path must be blocked pre-open");
+        assert_eq!(pre_err.source, "target_exe");
+        assert_eq!(pre_err.indicator, "EasyAntiCheat");
+        let target_err =
+            guard::check_anticheat_target_only(&AntiCheatPolicy::TargetOnly, Some(bare_path), 0)
+                .expect_err("bare anti-cheat exe_path must be blocked target-only");
+        assert_eq!(target_err.source, "target_exe");
+        assert_eq!(target_err.indicator, "EasyAntiCheat");
+        assert!(
+            guard::check_anticheat_pre_open(&AntiCheatPolicy::Disabled, Some(bare_path)).is_ok()
+        );
+        assert!(
+            guard::check_anticheat_target_only(&AntiCheatPolicy::Disabled, Some(bare_path), 0)
+                .is_ok()
+        );
 
         // Strict policy blocks running service/process
         assert!(evaluate_anticheat_probes(None, &["BEService.exe".into()], &[], &[]).is_err());
         // TargetOnly policy ignores unrelated host services/processes, but still blocks target modules!
         assert!(
-            evaluate_anticheat_probes_with_policy(
+            guard::evaluate_anticheat_probes_with_policy(
                 &AntiCheatPolicy::TargetOnly,
                 None,
                 &["BEService.exe".into()],
@@ -125,7 +130,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            evaluate_anticheat_probes_with_policy(
+            guard::evaluate_anticheat_probes_with_policy(
                 &AntiCheatPolicy::TargetOnly,
                 None,
                 &[],
@@ -136,7 +141,7 @@ mod tests {
         );
         // Disabled policy allows controlled synthetic harnesses
         assert!(
-            evaluate_anticheat_probes_with_policy(
+            guard::evaluate_anticheat_probes_with_policy(
                 &AntiCheatPolicy::Disabled,
                 None,
                 &["BEService.exe".into()],
@@ -328,7 +333,7 @@ mod tests {
     #[test]
     fn unicode_text_encoding_preserves_japanese_and_surrogate_pairs_and_config_flags() {
         let sample = "あいう😀テスト";
-        let events = encode_unicode_text_events(sample);
+        let events = session::encode_unicode_text_events(sample);
         // 3 hiragana + 2 UTF-16 surrogates for 😀 + 3 katakana = 8 UTF-16 code units
         assert_eq!(events.len(), 8);
         let units: Vec<u16> = events.iter().map(|e| e.arg0 as u16).collect();
@@ -468,7 +473,7 @@ mod tests {
         }
 
         // BFS must inspect depth-0 `zzz_EasyAntiCheat` BEFORE descending into `000_assets/`.
-        let found = scan_dir_for_anticheat(&root.0, 3)
+        let found = guard::scan_dir_for_anticheat(&root.0, 3)
             .expect("BFS must find root-level EasyAntiCheat despite >2,000 files in 000_assets");
         assert_eq!(found.source, "game_dir");
         assert_eq!(found.indicator, "EasyAntiCheat");
@@ -478,7 +483,7 @@ mod tests {
         std::fs::remove_dir_all(&eac_root).expect("remove root EasyAntiCheat");
         std::fs::write(deep_sub.join("EasyAntiCheat.dll"), b"").expect("write deep indicator");
         assert!(
-            scan_dir_for_anticheat(&root.0, 3).is_none(),
+            guard::scan_dir_for_anticheat(&root.0, 3).is_none(),
             "scan_dir_for_anticheat must enforce MAX_DIR_SCAN_ENTRIES cap"
         );
     }

@@ -67,7 +67,7 @@ impl Drop for ActivePidClaim {
 
 /// Encodes a Unicode Rust string into UTF-16 `EVT_CHAR` events (including UTF-16 surrogate pairs
 /// for supplementary plane characters such as emoji).
-pub fn encode_unicode_text_events(text: &str) -> Vec<VirtInputEvent> {
+pub(crate) fn encode_unicode_text_events(text: &str) -> Vec<VirtInputEvent> {
     let mut out = Vec::with_capacity(text.len());
     for unit in text.encode_utf16() {
         out.push(VirtInputEvent::new(EVT_CHAR, i32::from(unit), 1, 0));
@@ -534,7 +534,14 @@ impl VirtInputSession {
                     return Err(VirtInputError::Inactive);
                 }
                 if shm.push_event(evt) {
-                    shm.target_hwnd.store(raw, Ordering::Release);
+                    // Only overwrite `shm.target_hwnd` directly when the current consumer window is
+                    // already gone; while alive, `EVT_RETARGET_HWND` drains prior events in FIFO
+                    // order before updating `shm.target_hwnd`, subclassing `new_hwnd`, and handing
+                    // off the SPSC ring consumer.
+                    let active_target = u64_to_hwnd(shm.target_hwnd.load(Ordering::Acquire));
+                    if active_target == 0 || !win32::hwnd_belongs_to_pid(active_target, self.pid) {
+                        shm.target_hwnd.store(raw, Ordering::Release);
+                    }
                     self.hwnd.store(new_hwnd, Ordering::Release);
                     if guard.h_event != 0 {
                         win32::set_event(guard.h_event);
@@ -824,16 +831,18 @@ impl VirtInputSession {
         for (evt, wait_ms) in
             build_mouse_click_sequence(x, y, button, mod_vks, self.coord_space, self.timing)
         {
-            if evt.kind == EVT_KEY_UP {
-                // Pressed modifiers are always released best-effort in the cleanup block below.
-                continue;
-            }
             if let Err(e) = self.push_event(evt, true, true) {
                 err_opt = Some(e);
                 break;
             }
             match evt.kind {
                 EVT_KEY_DOWN => pressed_mods.push(evt.arg0 as u16),
+                EVT_KEY_UP => {
+                    let vk = evt.arg0 as u16;
+                    if let Some(pos) = pressed_mods.iter().rposition(|&m| m == vk) {
+                        pressed_mods.remove(pos);
+                    }
+                }
                 EVT_MOUSE_DOWN => button_pressed = true,
                 EVT_MOUSE_UP => button_pressed = false,
                 _ => {}

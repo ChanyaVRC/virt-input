@@ -121,7 +121,7 @@ pub fn resolve_dll_path(explicit: Option<&Path>) -> Result<PathBuf, VirtInputErr
 }
 
 /// Inspects a Windows PE file header on disk to determine whether it is 32-bit (`X86`) or 64-bit (`X64`).
-pub fn pe_file_arch(path: &Path) -> Option<ProcessArch> {
+pub(crate) fn pe_file_arch(path: &Path) -> Option<ProcessArch> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut dos = [0u8; 64];
     f.read_exact(&mut dos).ok()?;
@@ -234,7 +234,7 @@ pub fn resolve_dll_path_x86(explicit: Option<&Path>) -> Result<PathBuf, VirtInpu
 }
 
 /// Resolves the hook DLL matching `arch`, honoring explicit overrides and auto-discovery.
-pub fn resolve_dll_path_for_arch(
+pub(crate) fn resolve_dll_path_for_arch(
     arch: ProcessArch,
     explicit_x64: Option<&Path>,
     explicit_x86: Option<&Path>,
@@ -1418,11 +1418,6 @@ mod imp {
         }
     }
 
-    pub(crate) fn query_process_image_path(pid: u32) -> Option<PathBuf> {
-        let proc_handle = ProcessHandle::open_query_limited(pid).ok()?;
-        query_process_image_path_handle(&proc_handle)
-    }
-
     pub(crate) fn enumerate_running_process_names() -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         // SAFETY: Standard Toolhelp32 process snapshot.
@@ -1634,9 +1629,6 @@ mod imp {
         Err(VirtInputError::UnsupportedPlatform)
     }
     pub(crate) fn query_process_image_path_handle(_proc_handle: &ProcessHandle) -> Option<PathBuf> {
-        None
-    }
-    pub(crate) fn query_process_image_path(_pid: u32) -> Option<PathBuf> {
         None
     }
     pub(crate) fn enumerate_running_process_names() -> Result<Vec<String>, String> {
