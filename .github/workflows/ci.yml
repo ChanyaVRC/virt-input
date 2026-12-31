@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (x64 + i686 WoW64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (x64 + i686, all features)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --target i686-pc-windows-msvc -p virt-input-protocol -p virt-input-hook --all-targets --all-features -- -D warnings
+
+      - name: Build default hook DLLs (x64 + i686) and verify ole32.dll unlinked
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release -p virt-input-hook -p virt-input-cli -p virt-input-capi
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-hook
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-host --example wow64_hidden_target
+
+          foreach ($dll in @(
+            'target/release/virt_input_hook.dll',
+            'target/i686-pc-windows-msvc/release/virt_input_hook.dll'
+          )) {
+            $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dll))
+            if ($text -match '(?i)ole32\.dll') {
+              throw "Default build unexpectedly links ole32.dll: $dll"
+            }
+          }
+
+      - name: Test workspace (x64 + i686 default)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --release
+          cargo test --target i686-pc-windows-msvc --release -p virt-input-protocol -p virt-input-hook
+
+      - name: Build & test WASAPI audio-tap hook DLLs (x64 + i686)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release -p virt-input-hook --features wasapi-audio-tap
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-hook --features wasapi-audio-tap
+
+          foreach ($dll in @(
+            'target/release/virt_input_hook.dll',
+            'target/i686-pc-windows-msvc/release/virt_input_hook.dll'
+          )) {
+            $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dll))
+            if ($text -notmatch '(?i)ole32\.dll') {
+              throw "WASAPI build missing ole32.dll import: $dll"
+            }
+          }
+
+          cargo test --release -p virt-input-hook --features wasapi-audio-tap
+          cargo test --target i686-pc-windows-msvc --release -p virt-input-hook --features wasapi-audio-tap
+          cargo test --release -p virt-input-host --test real_process_integration

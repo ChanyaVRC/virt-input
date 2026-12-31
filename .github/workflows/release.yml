@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $env:INPUT_TAG
+          } else {
+            $env:REF_NAME
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag '$tag' (expected SemVer tag starting with 'v', e.g. v0.1.0)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify lint & default builds
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --target i686-pc-windows-msvc -p virt-input-protocol -p virt-input-hook --all-targets --all-features -- -D warnings
+
+          cargo build --release -p virt-input-hook -p virt-input-cli -p virt-input-capi
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-hook
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-host --example wow64_hidden_target
+
+          cargo test --workspace --release
+          cargo test --target i686-pc-windows-msvc --release -p virt-input-protocol -p virt-input-hook
+
+      - name: Stage default artifacts & build WASAPI variants
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:RELEASE_TAG
+          $stage = "dist/virt-input-$tag-windows"
+          New-Item -ItemType Directory -Force -Path "$stage/include" | Out-Null
+
+          Copy-Item target/release/virt_input_hook.dll "$stage/virt_input_hook.dll"
+          Copy-Item target/i686-pc-windows-msvc/release/virt_input_hook.dll "$stage/virt_input_hook_x86.dll"
+          Copy-Item target/release/virt-input-cli.exe "$stage/virt-input-cli.exe"
+          Copy-Item target/release/virt_input_capi.dll "$stage/virt_input_capi.dll"
+          Copy-Item target/release/virt_input_capi.dll.lib "$stage/virt_input_capi.dll.lib"
+          Copy-Item crates/virt-input-capi/include/virt_input.h "$stage/include/virt_input.h"
+          Copy-Item README.md "$stage/README.md"
+          Copy-Item crates/virt-input-cli/README.md "$stage/CLI-README.md"
+          Copy-Item LICENSE-MIT "$stage/LICENSE-MIT"
+          Copy-Item LICENSE-APACHE "$stage/LICENSE-APACHE"
+
+          cargo build --release -p virt-input-hook --features wasapi-audio-tap
+          cargo build --release --target i686-pc-windows-msvc -p virt-input-hook --features wasapi-audio-tap
+          cargo test --release -p virt-input-hook --features wasapi-audio-tap
+          cargo test --target i686-pc-windows-msvc --release -p virt-input-hook --features wasapi-audio-tap
+
+          Copy-Item target/release/virt_input_hook.dll "$stage/virt_input_hook_wasapi.dll"
+          Copy-Item target/i686-pc-windows-msvc/release/virt_input_hook.dll "$stage/virt_input_hook_x86_wasapi.dll"
+
+          $zip = "dist/virt-input-$tag-windows.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$hash  virt-input-$tag-windows.zip" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $zip = "dist/virt-input-$tag-windows.zip"
+          $sums = 'dist/SHA256SUMS.txt'
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+          } else {
+            gh release create $tag $zip $sums --target $env:TARGET_SHA --title "virt-input $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
