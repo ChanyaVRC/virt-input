@@ -48,8 +48,8 @@ pub const EVT_RAW_MOUSE_DELTA: u32 = 7;
 pub const EVT_RELEASE_ALL: u32 = 8;
 /// Sends synthetic `WM_ACTIVATEAPP` / `WM_NCACTIVATE` / `WM_ACTIVATE` / `WM_SETFOCUS`.
 pub const EVT_ACTIVATE_WINDOW: u32 = 9;
-/// Reserved for Phase 2: Unicode character input (`WM_CHAR` / `WM_UNICHAR`).
-/// `arg0 = unicode_scalar_or_utf16`, `arg1 = repeat_count`.
+/// Unicode character input (`WM_CHAR`).
+/// `arg0 = utf16_code_unit`, `arg1 = repeat_count`.
 pub const EVT_CHAR: u32 = 10;
 /// Reserved for Phase 2: Horizontal mouse wheel (`WM_MOUSEHWHEEL`).
 /// `arg0 = x`, `arg1 = y`, `arg2 = wheel_delta`, `flags` carries [`CoordSpace`].
@@ -81,8 +81,7 @@ pub const EVT_FLAG_COORD_CLIENT: u32 = 0x0001;
 pub const EVT_FLAG_COORD_NORMALIZED_Q16: u32 = 0x0002;
 /// Optional event flag: use `WM_SYSKEYDOWN`/`WM_SYSKEYUP` for Alt-modified key events.
 pub const EVT_FLAG_SYSKEY: u32 = 0x0004;
-/// Optional event flag on [`EVT_CHAR`]: dispatch `WM_UNICHAR` instead of UTF-16 `WM_CHAR`.
-pub const EVT_FLAG_UNICHAR: u32 = 0x0008;
+// Bit 0x0008 reserved (formerly unused EVT_FLAG_UNICHAR).
 /// Optional event flag on [`EVT_MOUSE_WHEEL`]/[`EVT_MOUSE_HWHEEL`]: use the DLL's live
 /// `cursor_screen_x`/`cursor_screen_y` instead of overwriting it with `arg0`/`arg1`.
 pub const EVT_FLAG_USE_LIVE_CURSOR: u32 = 0x0010;
@@ -799,11 +798,9 @@ mod tests {
     fn bitmask_constants_have_distinct_expected_abi_positions() {
         assert_eq!(EVT_FLAG_COORD_SPACE_MASK, 0x0003);
         assert_eq!(EVT_FLAG_SYSKEY, 0x0004);
-        assert_eq!(EVT_FLAG_UNICHAR, 0x0008);
         assert_eq!(EVT_FLAG_USE_LIVE_CURSOR, 0x0010);
         assert_eq!(
-            EVT_FLAG_USE_LIVE_CURSOR
-                & (EVT_FLAG_COORD_SPACE_MASK | EVT_FLAG_SYSKEY | EVT_FLAG_UNICHAR),
+            EVT_FLAG_USE_LIVE_CURSOR & (EVT_FLAG_COORD_SPACE_MASK | EVT_FLAG_SYSKEY | 0x0008),
             0
         );
 
