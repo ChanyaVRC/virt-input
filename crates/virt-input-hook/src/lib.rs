@@ -68,7 +68,6 @@ pub(crate) mod win_hook {
     const WM_CHAR: UINT = 0x0102;
     const WM_SYSKEYDOWN: UINT = 0x0104;
     const WM_SYSKEYUP: UINT = 0x0105;
-    const WM_UNICHAR: UINT = 0x0109;
     const WM_MOUSEMOVE: UINT = 0x0200;
     const WM_LBUTTONDOWN: UINT = 0x0201;
     const WM_LBUTTONUP: UINT = 0x0202;
@@ -1018,13 +1017,10 @@ pub(crate) mod win_hook {
         pcb_size: *mut UINT,
         cb_size_header: UINT,
     ) -> UINT {
-        if synth_rawinput_slot_index(h_raw_input).is_some() {
+        if let Some(pkt) = read_synth_rawinput(h_raw_input) {
             if pcb_size.is_null() {
                 return u32::MAX;
             }
-            let Some(pkt) = read_synth_rawinput(h_raw_input) else {
-                return u32::MAX;
-            };
             let needed = match ui_command {
                 RID_HEADER => size_of::<RAWINPUTHEADER>() as UINT,
                 RID_INPUT => pkt.header.dw_size.min(size_of::<RAWINPUT>() as UINT),
@@ -1295,6 +1291,10 @@ pub(crate) mod win_hook {
         dx: LONG,
         dy: LONG,
     ) {
+        // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
         let pkt = RAWINPUT {
             header: RAWINPUTHEADER {
                 dw_type: RIM_TYPEMOUSE,
@@ -1336,6 +1336,10 @@ pub(crate) mod win_hook {
         is_up: bool,
         is_syskey: bool,
     ) {
+        // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
         let scan = if scan_hint > 0 {
             (scan_hint as u32) & 0xFF
         } else {
@@ -1449,6 +1453,10 @@ pub(crate) mod win_hook {
                 CallWindowProcW(orig, hwnd, WM_NCACTIVATE, 1, 0);
                 CallWindowProcW(orig, hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
                 CallWindowProcW(orig, hwnd, WM_SETFOCUS, 0, 0);
+            }
+            // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return true;
             }
         }
 
@@ -1755,18 +1763,14 @@ pub(crate) mod win_hook {
             }
             EVT_CHAR => {
                 let repeat = (evt.arg1.max(1) as u32) & 0xFFFF;
-                let (msg, wp) = if (evt.flags & EVT_FLAG_UNICHAR) != 0 {
-                    (WM_UNICHAR, (evt.arg0 as u32) as WPARAM)
-                } else {
-                    (WM_CHAR, ((evt.arg0 as u32) & 0xFFFF) as WPARAM)
-                };
+                let wp = ((evt.arg0 as u32) & 0xFFFF) as WPARAM;
                 let child_focus = active_child_focus_hwnd(shm, hwnd);
                 // SAFETY: Calling original WndProc or focused child synchronously on UI thread.
                 unsafe {
                     if let Some(child) = child_focus {
-                        SendMessageW(child, msg, wp, repeat as LPARAM);
+                        SendMessageW(child, WM_CHAR, wp, repeat as LPARAM);
                     } else {
-                        CallWindowProcW(orig, hwnd, msg, wp, repeat as LPARAM);
+                        CallWindowProcW(orig, hwnd, WM_CHAR, wp, repeat as LPARAM);
                     }
                 }
             }
@@ -1788,14 +1792,17 @@ pub(crate) mod win_hook {
                 // stays unclamped for 3D cameras while virtual cursor stays clamped to clip/client rect.
                 unsafe {
                     dispatch_synth_raw_mouse(orig, hwnd, 0, 0, dx, dy);
-                    let mut pt = POINT { x: nx, y: ny };
-                    ScreenToClient(hwnd, &mut pt);
-                    let wp = mouse_wparam_from_shm(shm);
-                    CallWindowProcW(orig, hwnd, WM_MOUSEMOVE, wp, make_lparam(pt.x, pt.y));
+                    if IsWindow(hwnd) != 0 {
+                        let mut pt = POINT { x: nx, y: ny };
+                        ScreenToClient(hwnd, &mut pt);
+                        let wp = mouse_wparam_from_shm(shm);
+                        CallWindowProcW(orig, hwnd, WM_MOUSEMOVE, wp, make_lparam(pt.x, pt.y));
+                    }
                 }
             }
             EVT_RELEASE_ALL => {
                 crate::dinput_hook::win_dinput::reset_pending_state();
+                clear_raw_buffer_queue();
                 let mut pt = POINT {
                     x: shm.cursor_screen_x.load(Ordering::Acquire),
                     y: shm.cursor_screen_y.load(Ordering::Acquire),
@@ -1823,6 +1830,10 @@ pub(crate) mod win_hook {
                     != 0;
 
                 for (vk, slot) in shm.key_states.iter().enumerate() {
+                    // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+                    if unsafe { IsWindow(hwnd) } == 0 {
+                        break;
+                    }
                     if (slot.load(Ordering::Acquire) & 0x80) == 0 {
                         continue;
                     }
@@ -1838,17 +1849,25 @@ pub(crate) mod win_hook {
                     unsafe {
                         match vk {
                             VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2 => {
-                                let (msg, wp, ri_flag) = match vk {
-                                    VK_RBUTTON => (WM_RBUTTONUP, 0usize, RI_MOUSE_RIGHT_BUTTON_UP),
-                                    VK_MBUTTON => (WM_MBUTTONUP, 0usize, RI_MOUSE_MIDDLE_BUTTON_UP),
+                                let (btn, msg, wp, ri_flag) = match vk {
+                                    VK_RBUTTON => {
+                                        (BTN_RIGHT, WM_RBUTTONUP, 0usize, RI_MOUSE_RIGHT_BUTTON_UP)
+                                    }
+                                    VK_MBUTTON => (
+                                        BTN_MIDDLE,
+                                        WM_MBUTTONUP,
+                                        0usize,
+                                        RI_MOUSE_MIDDLE_BUTTON_UP,
+                                    ),
                                     VK_XBUTTON1 => {
-                                        (WM_XBUTTONUP, XBUTTON1 << 16, RI_MOUSE_BUTTON_4_UP)
+                                        (BTN_X1, WM_XBUTTONUP, XBUTTON1 << 16, RI_MOUSE_BUTTON_4_UP)
                                     }
                                     VK_XBUTTON2 => {
-                                        (WM_XBUTTONUP, XBUTTON2 << 16, RI_MOUSE_BUTTON_5_UP)
+                                        (BTN_X2, WM_XBUTTONUP, XBUTTON2 << 16, RI_MOUSE_BUTTON_5_UP)
                                     }
-                                    _ => (WM_LBUTTONUP, 0usize, RI_MOUSE_LEFT_BUTTON_UP),
+                                    _ => (BTN_LEFT, WM_LBUTTONUP, 0usize, RI_MOUSE_LEFT_BUTTON_UP),
                                 };
+                                crate::dinput_hook::win_dinput::record_mouse_button(btn, false);
                                 if mouse_dest != hwnd {
                                     SendMessageW(mouse_dest, msg, wp, lp_mouse);
                                 } else {
@@ -1859,6 +1878,9 @@ pub(crate) mod win_hook {
                             _ => {
                                 let (wm_vk, scan, force_ext) =
                                     canonical_modifier_wm_vk_and_scan(vk as u32, 0);
+                                crate::dinput_hook::win_dinput::record_key_event(
+                                    vk as u32, scan, force_ext, false,
+                                );
                                 let lp = build_key_lparam(wm_vk, scan, force_ext, true, false);
                                 if let Some(child) = child_focus {
                                     SendMessageW(child, WM_KEYUP, wm_vk as WPARAM, lp);
@@ -1874,7 +1896,6 @@ pub(crate) mod win_hook {
                 }
                 shm.clear_all_keys();
                 shm.reset_all_gamepads_neutral();
-                clear_raw_buffer_queue();
                 VIRTUAL_CAPTURE_HWND.store(0, Ordering::Release);
                 VIRTUAL_FOCUS_HWND.store(0, Ordering::Release);
             }
@@ -1955,6 +1976,10 @@ pub(crate) mod win_hook {
                 if target != 0 && target != hwnd {
                     return 0;
                 }
+                // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return 0;
+                }
                 let mut processed = 0usize;
                 while processed < EVENT_RING_CAP {
                     let Some(evt) = shm.pop_event() else {
@@ -1964,7 +1989,8 @@ pub(crate) mod win_hook {
                     let stop_batch =
                         unsafe { dispatch_single_event_on_ui_thread(orig, hwnd, &shm, evt) };
                     processed += 1;
-                    if stop_batch {
+                    // SAFETY: `IsWindow` safely validates any arbitrary `HWND` value.
+                    if stop_batch || unsafe { IsWindow(hwnd) } == 0 {
                         break;
                     }
                 }
@@ -3168,10 +3194,32 @@ pub(crate) mod win_hook {
 
         #[test]
         fn evt_release_all_retarget_hwnd_live_cursor_wheel_and_wndproc_table_isolation() {
+            let class_w = to_wide_null("STATIC");
+            let title_w = to_wide_null("");
+            // SAFETY: Creating an invisible message-capable test window owned by this thread.
+            let h_src = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_w.as_ptr(),
+                    title_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                )
+            };
+            assert_ne!(h_src, 0, "CreateWindowExW(STATIC) for h_src must succeed");
+            let h_src_u64 = hwnd_to_u64(h_src);
+
             let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
             // SAFETY: All fields are atomics where zeroed is valid.
             let shm = unsafe { mem.assume_init_mut() };
-            shm.init_fresh(0x1111, 321, 654);
+            shm.init_fresh(h_src_u64, 321, 654);
             shm.active.store(1, Ordering::Release);
             let _guard = ScopedShmTestGuard::install(shm);
 
@@ -3189,11 +3237,11 @@ pub(crate) mod win_hook {
             // 2. EVT_MOUSE_WHEEL with EVT_FLAG_USE_LIVE_CURSOR preserves live cursor coords
             MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
             LATE_ACTIVATE_SENT.store(true, Ordering::Release);
-            // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
+            // SAFETY: Calling UI dispatch helper with local `mock_wndproc` and live `h_src`.
             let stop_wheel = unsafe {
                 dispatch_single_event_on_ui_thread(
                     orig,
-                    0x1111,
+                    h_src,
                     shm,
                     VirtInputEvent::with_flags(
                         EVT_MOUSE_WHEEL,
@@ -3214,21 +3262,44 @@ pub(crate) mod win_hook {
             );
             MOCK_WNDPROC_LOG.with(|l| {
                 let log = l.borrow();
-                assert!(log.iter().any(|&(h, m, _, lp)| h == 0x1111
+                assert!(log.iter().any(|&(h, m, _, lp)| h == h_src
                     && m == WM_MOUSEWHEEL
                     && lp == make_lparam(321, 654)));
             });
 
-            // 3. EVT_RELEASE_ALL emits canonical WM_KEYUP + WM_*BUTTONUP + WM_INPUT before clearing SHM
+            // 3. EVT_RELEASE_ALL clears stale RAW_BUFFER_QUEUE entries BEFORE releasing, emits
+            //    canonical WM_KEYUP + WM_*BUTTONUP + WM_INPUT, and retains the synthetic release
+            //    packets in RAW_BUFFER_QUEUE for GetRawInputBuffer consumers.
+            clear_raw_buffer_queue();
+            enqueue_raw_buffer_pkt(RAWINPUT {
+                header: RAWINPUTHEADER {
+                    dw_type: RIM_TYPEMOUSE,
+                    dw_size: (size_of::<RAWINPUTHEADER>() + size_of::<RAWMOUSE>()) as DWORD,
+                    h_device: 0x11,
+                    w_param: RIM_INPUT,
+                },
+                data: RAWINPUT_DATA {
+                    mouse: RAWMOUSE {
+                        us_flags: 0,
+                        _pad: 0,
+                        us_button_flags: 0,
+                        us_button_data: 0,
+                        ul_raw_buttons: 0,
+                        l_last_x: 999,
+                        l_last_y: -999,
+                        ul_extra_information: 0,
+                    },
+                },
+            });
             shm.set_key_down(VK_RSHIFT, true);
             shm.set_key_down(0x41, true);
             shm.set_key_down(VK_LBUTTON, true);
             MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
-            // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
+            // SAFETY: Calling UI dispatch helper with local `mock_wndproc` and live `h_src`.
             let stop_rel = unsafe {
                 dispatch_single_event_on_ui_thread(
                     orig,
-                    0x1111,
+                    h_src,
                     shm,
                     VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0),
                 )
@@ -3246,6 +3317,54 @@ pub(crate) mod win_hook {
                 assert!(log.iter().any(|&(_, m, wp, _)| m == WM_KEYUP && wp == 0x41));
                 assert!(log.iter().filter(|&&(_, m, _, _)| m == WM_INPUT).count() >= 3);
             });
+            // Verify RAW_BUFFER_QUEUE still holds the 3 synthetic release packets (and NOT the stale 999 delta).
+            let mut raw_buf = [0u8; 512];
+            let mut raw_buf_sz = raw_buf.len() as UINT;
+            // SAFETY: Valid 512-byte stack buffer passed to `GetRawInputBuffer` detour.
+            let rel_pkt_count = unsafe {
+                detour_get_raw_input_buffer(
+                    raw_buf.as_mut_ptr() as *mut c_void,
+                    &mut raw_buf_sz,
+                    size_of::<RAWINPUTHEADER>() as UINT,
+                )
+            };
+            assert_eq!(
+                rel_pkt_count, 3,
+                "EVT_RELEASE_ALL must retain its 3 synthetic release packets in RAW_BUFFER_QUEUE"
+            );
+            let mut offset = 0usize;
+            let mut saw_lbtn_up = false;
+            let mut saw_a_up = false;
+            let mut saw_rshift_up = false;
+            for _ in 0..rel_pkt_count {
+                // SAFETY: `detour_get_raw_input_buffer` copied `rel_pkt_count` aligned `RAWINPUT` structs.
+                let pkt = unsafe {
+                    core::ptr::read_unaligned(raw_buf.as_ptr().add(offset) as *const RAWINPUT)
+                };
+                offset += rawinput_aligned_size(pkt.header.dw_size);
+                if pkt.header.dw_type == RIM_TYPEMOUSE {
+                    // SAFETY: `dw_type == RIM_TYPEMOUSE` selects the `mouse` union variant.
+                    let m = unsafe { pkt.data.mouse };
+                    assert_ne!(m.l_last_x, 999, "stale pre-release packet must be cleared");
+                    if m.us_button_flags == RI_MOUSE_LEFT_BUTTON_UP {
+                        saw_lbtn_up = true;
+                    }
+                } else if pkt.header.dw_type == RIM_TYPEKEYBOARD {
+                    // SAFETY: `dw_type == RIM_TYPEKEYBOARD` selects the `keyboard` union variant.
+                    let k = unsafe { pkt.data.keyboard };
+                    assert_ne!(
+                        k.flags & RI_KEY_BREAK,
+                        0,
+                        "release packet must have RI_KEY_BREAK"
+                    );
+                    if k.vkey == 0x41 {
+                        saw_a_up = true;
+                    } else if k.vkey == VK_SHIFT as WORD && k.make_code == 0x36 {
+                        saw_rshift_up = true;
+                    }
+                }
+            }
+            assert!(saw_lbtn_up && saw_a_up && saw_rshift_up);
 
             // 4a. EVT_RETARGET_HWND with an invalid/stale HWND must NOT overwrite `target_hwnd`
             VIRTUAL_FOCUS_HWND.store(0x9999, Ordering::Release);
@@ -3254,21 +3373,19 @@ pub(crate) mod win_hook {
             let stop_invalid = unsafe {
                 dispatch_single_event_on_ui_thread(
                     orig,
-                    0x1111,
+                    h_src,
                     shm,
                     VirtInputEvent::new(EVT_RETARGET_HWND, 0x2222, 0, 0),
                 )
             };
             assert!(!stop_invalid, "invalid HWND retarget must not abort batch");
-            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), 0x1111);
+            assert_eq!(shm.target_hwnd.load(Ordering::Acquire), h_src_u64);
             assert_eq!(VIRTUAL_FOCUS_HWND.load(Ordering::Acquire), 0x9999);
             assert!(LATE_ACTIVATE_SENT.load(Ordering::Acquire));
 
             // 4b. EVT_RETARGET_HWND with a real live HWND clears focus/activate state, subclasses
             //     the new window under SUBCLASS_LOCK, and signals batch stop so queued events for
             //     H2 are NOT dispatched on old H1
-            let class_w = to_wide_null("STATIC");
-            let title_w = to_wide_null("");
             // SAFETY: Creating an invisible message-capable test window owned by this thread.
             let h_real = unsafe {
                 CreateWindowExW(
@@ -3297,7 +3414,7 @@ pub(crate) mod win_hook {
             let mut drained = 0usize;
             while let Some(evt) = shm.pop_event() {
                 // SAFETY: Calling UI dispatch helper with local `mock_wndproc`.
-                let stop = unsafe { dispatch_single_event_on_ui_thread(orig, 0x1111, shm, evt) };
+                let stop = unsafe { dispatch_single_event_on_ui_thread(orig, h_src, shm, evt) };
                 drained += 1;
                 if stop {
                     break;
@@ -3316,11 +3433,179 @@ pub(crate) mod win_hook {
                 "subsequent queued event must remain in ring for H2"
             );
 
-            // Clean up real window before dropping test SHM guard.
+            // Clean up real windows before dropping test SHM guard.
             safe_unsubclass_window(h_real);
             SUBCLASSED_HWND.store(0, Ordering::Release);
-            // SAFETY: Destroying test-owned window after restoring its original WndProc.
-            unsafe { DestroyWindow(h_real) };
+            // SAFETY: Destroying test-owned windows after restoring original WndProc.
+            unsafe {
+                DestroyWindow(h_real);
+                DestroyWindow(h_src);
+            }
+        }
+
+        thread_local! {
+            static DESTROY_ON_MSG: core::cell::Cell<UINT> = const { core::cell::Cell::new(0) };
+        }
+
+        unsafe extern "system" fn destroying_wndproc(
+            hwnd: HWND,
+            msg: UINT,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let _ = MOCK_WNDPROC_LOG.try_with(|log| {
+                log.borrow_mut().push((hwnd, msg, wparam, lparam));
+            });
+            if DESTROY_ON_MSG.get() == msg {
+                DESTROY_ON_MSG.set(0);
+                // SAFETY: Destroying test-owned window synchronously inside its mock WndProc.
+                unsafe { DestroyWindow(hwnd) };
+            }
+            0
+        }
+
+        unsafe extern "system" fn mock_orig_get_raw_input_data(
+            _h_raw_input: HRAWINPUT,
+            _ui_command: UINT,
+            _p_data: *mut c_void,
+            _pcb_size: *mut UINT,
+            _cb_size_header: UINT,
+        ) -> UINT {
+            0x1234
+        }
+
+        #[test]
+        fn destroyed_hwnd_aborts_dispatch_and_empty_synth_handle_forwards_to_orig() {
+            let class_w = to_wide_null("STATIC");
+            let title_w = to_wide_null("");
+            let create_hidden = || {
+                // SAFETY: Creating an invisible message-capable test window owned by this thread.
+                let h = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_w.as_ptr(),
+                        title_w.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null_mut(),
+                    )
+                };
+                assert_ne!(h, 0);
+                h
+            };
+
+            let mut mem = MaybeUninit::<SharedVirtInputState>::zeroed();
+            // SAFETY: All fields are atomics where zeroed is valid.
+            let shm = unsafe { mem.assume_init_mut() };
+            let h1 = create_hidden();
+            shm.init_fresh(hwnd_to_u64(h1), 100, 100);
+            shm.active.store(1, Ordering::Release);
+            let _guard = ScopedShmTestGuard::install(shm);
+
+            let orig = destroying_wndproc as *const () as isize;
+            LATE_ACTIVATE_SENT.store(true, Ordering::Release);
+
+            // 1. WM_KEYDOWN destroys h1 -> skip follow-up WM_INPUT and break WM_VIRT_INPUT_DISPATCH loop.
+            set_orig_wndproc(h1, orig);
+            assert!(shm.push_event(VirtInputEvent::new(EVT_KEY_DOWN, 0x41, 0x1E, 0)));
+            assert!(shm.push_event(VirtInputEvent::new(EVT_KEY_DOWN, 0x42, 0x30, 0)));
+            MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
+            DESTROY_ON_MSG.set(WM_KEYDOWN);
+            // SAFETY: Calling `hook_wndproc` directly on UI thread for live test window `h1`.
+            unsafe { hook_wndproc(h1, WM_VIRT_INPUT_DISPATCH, 0, 0) };
+            remove_orig_wndproc(h1);
+            // SAFETY: `IsWindow` safely validates arbitrary `HWND`.
+            assert_eq!(unsafe { IsWindow(h1) }, 0);
+            MOCK_WNDPROC_LOG.with(|l| {
+                let log = l.borrow();
+                assert_eq!(
+                    log.len(),
+                    1,
+                    "no WM_INPUT or 2nd event may run after DestroyWindow: {log:?}"
+                );
+                assert_eq!(log[0].1, WM_KEYDOWN);
+                assert_eq!(log[0].2, 0x41);
+            });
+            assert_eq!(
+                shm.pop_event(),
+                Some(VirtInputEvent::new(EVT_KEY_DOWN, 0x42, 0x30, 0)),
+                "2nd event must remain unpopped after dispatch loop breaks on destroyed hwnd"
+            );
+
+            // 2. EVT_RAW_MOUSE_DELTA where WM_INPUT destroys h2 -> skip follow-up WM_MOUSEMOVE.
+            let h2 = create_hidden();
+            MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
+            DESTROY_ON_MSG.set(WM_INPUT);
+            // SAFETY: Calling UI dispatch helper on live test window `h2`.
+            unsafe {
+                dispatch_single_event_on_ui_thread(
+                    orig,
+                    h2,
+                    shm,
+                    VirtInputEvent::new(EVT_RAW_MOUSE_DELTA, 10, -5, 0),
+                );
+            }
+            // SAFETY: `IsWindow` safely validates arbitrary `HWND`.
+            assert_eq!(unsafe { IsWindow(h2) }, 0);
+            MOCK_WNDPROC_LOG.with(|l| {
+                let log = l.borrow();
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].1, WM_INPUT);
+            });
+
+            // 3. EVT_RELEASE_ALL where first WM_KEYUP destroys h3 -> stop loop, still clear SHM.
+            let h3 = create_hidden();
+            shm.set_key_down(0x41, true);
+            shm.set_key_down(0x42, true);
+            MOCK_WNDPROC_LOG.with(|l| l.borrow_mut().clear());
+            DESTROY_ON_MSG.set(WM_KEYUP);
+            // SAFETY: Calling UI dispatch helper on live test window `h3`.
+            unsafe {
+                dispatch_single_event_on_ui_thread(
+                    orig,
+                    h3,
+                    shm,
+                    VirtInputEvent::new(EVT_RELEASE_ALL, 0, 0, 0),
+                );
+            }
+            // SAFETY: `IsWindow` safely validates arbitrary `HWND`.
+            assert_eq!(unsafe { IsWindow(h3) }, 0);
+            assert_eq!(shm.read_key_state(0x41), 0);
+            assert_eq!(shm.read_key_state(0x42), 0);
+            MOCK_WNDPROC_LOG.with(|l| {
+                let log = l.borrow();
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].1, WM_KEYUP);
+                assert_eq!(log[0].2, 0x41);
+            });
+
+            // 4. Finding #13: colliding HRAWINPUT with empty TLS slot forwards to ORIG_GET_RAW_INPUT_DATA.
+            let prev = ORIG_GET_RAW_INPUT_DATA.swap(
+                mock_orig_get_raw_input_data as *const () as *mut c_void,
+                Ordering::AcqRel,
+            );
+            let mut sz: UINT = 0;
+            // SAFETY: `ORIG_GET_RAW_INPUT_DATA` points to `mock_orig_get_raw_input_data`.
+            let ret = unsafe {
+                detour_get_raw_input_data(
+                    SYNTH_RAWINPUT_HANDLE_BASE,
+                    RID_INPUT,
+                    null_mut(),
+                    &mut sz,
+                    size_of::<RAWINPUTHEADER>() as UINT,
+                )
+            };
+            ORIG_GET_RAW_INPUT_DATA.store(prev, Ordering::Release);
+            assert_eq!(
+                ret, 0x1234,
+                "unpopulated synthetic handle range must forward to original GetRawInputData"
+            );
         }
     }
 }

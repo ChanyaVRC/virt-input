@@ -824,6 +824,7 @@ pub mod win_wasapi {
     #[derive(Clone, Copy)]
     pub(crate) struct RenderSlot {
         pub(crate) client_ptr: usize,
+        pub(crate) owner_client_ptr: usize,
         pub(crate) last_buf_ptr: usize,
         pub(crate) last_buf_frames: u32,
         pub(crate) last_used_seq: u64,
@@ -841,6 +842,7 @@ pub mod win_wasapi {
         pub(crate) const fn empty() -> Self {
             Self {
                 client_ptr: 0,
+                owner_client_ptr: 0,
                 last_buf_ptr: 0,
                 last_buf_frames: 0,
                 last_used_seq: 0,
@@ -982,6 +984,68 @@ pub mod win_wasapi {
             entry.format.is_valid().then_some(entry.format)
         }
 
+        pub(crate) fn evict_client_format(&mut self, audio_client: usize) {
+            if audio_client == 0 {
+                return;
+            }
+            for entry in &mut self.client_formats {
+                if entry.client_ptr == audio_client {
+                    *entry = ClientFormatEntry::empty();
+                }
+            }
+        }
+
+        pub(crate) fn evict_com_object(&mut self, ptr: usize) {
+            if ptr == 0 {
+                return;
+            }
+            let mut related_client: usize = 0;
+            for slot in &mut self.slots {
+                if slot.client_ptr == ptr || slot.owner_client_ptr == ptr {
+                    if slot.client_ptr == ptr && slot.owner_client_ptr != 0 {
+                        related_client = slot.owner_client_ptr;
+                    }
+                    if self.primary.primary_client == slot.client_ptr {
+                        self.primary.reset();
+                    }
+                    *slot = RenderSlot::empty();
+                }
+            }
+            for entry in &mut self.client_formats {
+                if entry.client_ptr == ptr
+                    || (related_client != 0 && entry.client_ptr == related_client)
+                {
+                    *entry = ClientFormatEntry::empty();
+                }
+            }
+        }
+
+        pub(crate) fn reset_render_slot_format(
+            &mut self,
+            audio_client: usize,
+            render_client: usize,
+            default_fmt: AudioFormatInfo,
+        ) {
+            if render_client == 0 {
+                return;
+            }
+            if let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.client_ptr == render_client)
+            {
+                slot.owner_client_ptr = audio_client;
+                slot.format = default_fmt;
+                slot.format_verified = false;
+                slot.exact_layout = false;
+                slot.rate_verified = false;
+                slot.rate_probe_start_ms = 0;
+                slot.rate_probe_last_ms = 0;
+                slot.rate_probe_frames = 0;
+                slot.rate_probe_buffers = 0;
+            }
+        }
+
         /// Finds or allocates/evicts an idle slot inside `slots` for `render_client`.
         /// Never evicts a slot with an active in-flight `last_buf_ptr != 0`.
         pub(crate) fn bind_slot_in<'a>(
@@ -1005,6 +1069,10 @@ pub mod win_wasapi {
                     slot.format_verified = true;
                     slot.exact_layout = true;
                     slot.rate_verified = true;
+                    slot.rate_probe_start_ms = 0;
+                    slot.rate_probe_last_ms = 0;
+                    slot.rate_probe_frames = 0;
+                    slot.rate_probe_buffers = 0;
                 }
                 return Some(slot);
             }
@@ -1016,6 +1084,7 @@ pub mod win_wasapi {
             if let Some(idx) = slots.iter().position(|s| s.client_ptr == 0) {
                 let slot = &mut slots[idx];
                 slot.client_ptr = render_client;
+                slot.owner_client_ptr = 0;
                 slot.last_buf_ptr = 0;
                 slot.last_buf_frames = 0;
                 slot.last_used_seq = cur_seq;
@@ -1038,6 +1107,7 @@ pub mod win_wasapi {
                 .map(|(i, _)| i)?;
             let slot = &mut slots[best_idx];
             slot.client_ptr = render_client;
+            slot.owner_client_ptr = 0;
             slot.last_buf_ptr = 0;
             slot.last_buf_frames = 0;
             slot.last_used_seq = cur_seq;
@@ -1052,14 +1122,21 @@ pub mod win_wasapi {
             Some(slot)
         }
 
-        pub(crate) fn bind_format(&mut self, render_client: usize, fmt: AudioFormatInfo) {
-            let _ = Self::bind_slot_in(
+        pub(crate) fn bind_format(
+            &mut self,
+            audio_client: usize,
+            render_client: usize,
+            fmt: AudioFormatInfo,
+        ) {
+            if let Some(slot) = Self::bind_slot_in(
                 &mut self.slots,
                 &mut self.seq,
                 render_client,
                 Some(fmt),
                 fmt,
-            );
+            ) {
+                slot.owner_client_ptr = audio_client;
+            }
         }
 
         pub(crate) fn record_get_buffer(
@@ -1141,6 +1218,8 @@ pub mod win_wasapi {
 
     static ORIG_CLIENT_INIT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static ORIG_CLIENT_GET_SERVICE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ORIG_CLIENT_RELEASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static ORIG_RENDER_RELEASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static ORIG_RENDER_GET_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
     static ORIG_RENDER_RELEASE_BUFFER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
@@ -1308,6 +1387,8 @@ pub mod win_wasapi {
             // SAFETY: On successful `Initialize`, `p_format` was validated by WASAPI.
             if let Some(fmt) = unsafe { parse_waveformat(p_format) } {
                 lock_render_state().record_client_format(this as usize, fmt);
+            } else {
+                lock_render_state().evict_client_format(this as usize);
             }
         }
         hr
@@ -1330,13 +1411,46 @@ pub mod win_wasapi {
             // SAFETY: Both `riid` and `ppv` are non-null and validated by succeeded `GetService`.
             let (id, render_ptr) = unsafe { (*riid, *ppv as usize) };
             if id == IID_IAUDIO_RENDER_CLIENT {
+                let def_fmt = default_mix_format();
                 let mut st = lock_render_state();
                 if let Some(fmt) = st.lookup_client_format(this as usize) {
-                    st.bind_format(render_ptr, fmt);
+                    st.bind_format(this as usize, render_ptr, fmt);
+                } else {
+                    st.reset_render_slot_format(this as usize, render_ptr, def_fmt);
                 }
             }
         }
         hr
+    }
+
+    unsafe extern "system" fn detour_client_release(this: *mut c_void) -> u32 {
+        let orig = ORIG_CLIENT_RELEASE.load(Ordering::Acquire);
+        if orig.is_null() {
+            return 0;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IUnknown::Release`'s ABI.
+        let f: FnRelease = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding COM `IUnknown::Release` unchanged without holding `RENDER_STATE`.
+        let rc = unsafe { f(this) };
+        if rc == 0 {
+            lock_render_state().evict_com_object(this as usize);
+        }
+        rc
+    }
+
+    unsafe extern "system" fn detour_render_release(this: *mut c_void) -> u32 {
+        let orig = ORIG_RENDER_RELEASE.load(Ordering::Acquire);
+        if orig.is_null() {
+            return 0;
+        }
+        // SAFETY: `orig` is the MinHook trampoline matching `IUnknown::Release`'s ABI.
+        let f: FnRelease = unsafe { core::mem::transmute(orig) };
+        // SAFETY: Forwarding COM `IUnknown::Release` unchanged without holding `RENDER_STATE`.
+        let rc = unsafe { f(this) };
+        if rc == 0 {
+            lock_render_state().evict_com_object(this as usize);
+        }
+        rc
     }
 
     unsafe extern "system" fn detour_render_get_buffer(
@@ -1465,19 +1579,16 @@ pub mod win_wasapi {
                     && byte_len > 0
                     && byte_len <= MAX_RENDER_BUFFER_BYTES
                 {
-                    let read_len = if flag_silent {
-                        0
-                    } else if exact_layout {
-                        byte_len
-                    } else {
+                    let safe_len = if !flag_silent || (mute_local && exact_layout) {
                         safe_readable_bytes(buf_ptr, byte_len)
+                    } else {
+                        0
                     };
+                    let read_len = if flag_silent { 0 } else { safe_len };
                     let read_slice = if read_len > 0 {
-                        // SAFETY: When `exact_layout` is true, `buf_ptr` holds `byte_len` bytes
-                        // guaranteed by `IAudioClient::Initialize` + `GetBuffer(max_frames)` with
-                        // `actual_frames <= max_frames`; otherwise `safe_readable_bytes` verified
-                        // `[buf_ptr, buf_ptr + read_len)` is committed, readable (non-guard)
-                        // memory. WASAPI grants exclusive access until original `ReleaseBuffer`.
+                        // SAFETY: `safe_readable_bytes` verified `[buf_ptr, buf_ptr + read_len)`
+                        // is committed, readable (non-guard) memory within `byte_len`, and WASAPI
+                        // grants exclusive access to the buffer until original `ReleaseBuffer`.
                         Some(unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, read_len) })
                     } else {
                         None
@@ -1500,15 +1611,18 @@ pub mod win_wasapi {
                         }
                     }
                     if mute_local {
-                        // Only zero-fill when `exact_layout` is proven by `IAudioClient::Initialize`;
-                        // for pre-initialized streams rely strictly on `AUDCLNT_BUFFERFLAGS_SILENT`
-                        // so an inferred channel count can never corrupt adjacent memory.
-                        if exact_layout {
+                        // Only zero-fill when `exact_layout` is proven by `IAudioClient::Initialize`,
+                        // additionally clamped to `safe_len` via `safe_readable_bytes` as
+                        // defense-in-depth; for pre-initialized streams rely strictly on
+                        // `AUDCLNT_BUFFERFLAGS_SILENT` so an inferred channel count can never
+                        // corrupt adjacent memory.
+                        if exact_layout && safe_len > 0 {
                             // SAFETY: `read_slice` is no longer live, `exact_layout` guarantees
-                            // `buf_ptr` owns `byte_len` writable bytes from `GetBuffer`, and
-                            // WASAPI grants exclusive mutable access until original `ReleaseBuffer`.
+                            // `buf_ptr` owns `byte_len` writable bytes from `GetBuffer` (clamped
+                            // to committed `safe_len <= byte_len`), and WASAPI grants exclusive
+                            // mutable access until original `ReleaseBuffer`.
                             unsafe {
-                                core::slice::from_raw_parts_mut(buf_ptr as *mut u8, byte_len)
+                                core::slice::from_raw_parts_mut(buf_ptr as *mut u8, safe_len)
                                     .fill(0);
                             }
                         }
@@ -1655,6 +1769,8 @@ pub mod win_wasapi {
 
         let mut init_fn: *mut c_void = null_mut();
         let mut get_svc_fn: *mut c_void = null_mut();
+        let mut client_rel_fn: *mut c_void = null_mut();
+        let mut render_rel_fn: *mut c_void = null_mut();
         let mut get_buf_fn: *mut c_void = null_mut();
         let mut rel_buf_fn: *mut c_void = null_mut();
 
@@ -1745,6 +1861,8 @@ pub mod win_wasapi {
             unsafe {
                 init_fn = vtable_fn(client, SLOT_CLIENT_INITIALIZE);
                 get_svc_fn = vtable_fn(client, SLOT_CLIENT_GET_SERVICE);
+                client_rel_fn = vtable_fn(client, SLOT_RELEASE);
+                render_rel_fn = vtable_fn(render, SLOT_RELEASE);
                 get_buf_fn = vtable_fn(render, SLOT_RENDER_GET_BUFFER);
                 rel_buf_fn = vtable_fn(render, SLOT_RENDER_RELEASE_BUFFER);
             }
@@ -1787,6 +1905,22 @@ pub mod win_wasapi {
             {
                 ORIG_CLIENT_GET_SERVICE.store(orig, Ordering::Release);
                 let _ = MinHook::enable_hook(get_svc_fn);
+            }
+            if !client_rel_fn.is_null()
+                && let Ok(orig) =
+                    MinHook::create_hook(client_rel_fn, detour_client_release as *mut c_void)
+            {
+                ORIG_CLIENT_RELEASE.store(orig, Ordering::Release);
+                let _ = MinHook::enable_hook(client_rel_fn);
+            }
+            // Never double-hook if `IAudioClient` and `IAudioRenderClient` share one `Release`.
+            if !render_rel_fn.is_null()
+                && render_rel_fn != client_rel_fn
+                && let Ok(orig) =
+                    MinHook::create_hook(render_rel_fn, detour_render_release as *mut c_void)
+            {
+                ORIG_RENDER_RELEASE.store(orig, Ordering::Release);
+                let _ = MinHook::enable_hook(render_rel_fn);
             }
             if let Ok(orig_gb) =
                 MinHook::create_hook(get_buf_fn, detour_render_get_buffer as *mut c_void)
@@ -1902,6 +2036,221 @@ pub mod win_wasapi {
                     shm.packets_sent.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod wasapi_com_reuse_tests {
+        use super::*;
+        use core::mem::MaybeUninit;
+
+        static MOCK_RELEASE_RC: AtomicU32 = AtomicU32::new(1);
+        static MOCK_INIT_HR: AtomicI32 = AtomicI32::new(S_OK);
+        static MOCK_GET_SVC_RENDER_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn mock_com_release(_this: *mut c_void) -> u32 {
+            MOCK_RELEASE_RC.load(Ordering::Acquire)
+        }
+
+        unsafe extern "system" fn mock_client_init(
+            _this: *mut c_void,
+            _share_mode: u32,
+            _stream_flags: u32,
+            _hns_buf_dur: i64,
+            _hns_periodicity: i64,
+            _p_format: *const WAVEFORMATEX,
+            _audio_session_guid: *const GUID,
+        ) -> HRESULT {
+            MOCK_INIT_HR.load(Ordering::Acquire)
+        }
+
+        unsafe extern "system" fn mock_client_get_service(
+            _this: *mut c_void,
+            _riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if !ppv.is_null() {
+                // SAFETY: Test passes a valid stack `*mut c_void`.
+                unsafe { *ppv = MOCK_GET_SVC_RENDER_PTR.load(Ordering::Acquire) as *mut c_void };
+            }
+            S_OK
+        }
+
+        #[test]
+        fn com_release_zero_parse_none_and_get_service_miss_evict_stale_exact_layout() {
+            let fmt_8ch = AudioFormatInfo {
+                sample_rate: 48_000,
+                channels: 8,
+                bits_per_sample: 32,
+                is_float: true,
+            };
+            let client_a: usize = 0x7A00_0100;
+            let render_a: usize = 0x7A00_0108;
+            let client_r: usize = 0x7A00_0180;
+            let render_r: usize = 0x7A00_0188;
+            let client_b: usize = 0x7A00_0200;
+            let render_b: usize = 0x7A00_0208;
+
+            let prev_rel = ORIG_CLIENT_RELEASE.swap(
+                mock_com_release as *const () as *mut c_void,
+                Ordering::AcqRel,
+            );
+            let prev_rrel = ORIG_RENDER_RELEASE.swap(
+                mock_com_release as *const () as *mut c_void,
+                Ordering::AcqRel,
+            );
+            let prev_init = ORIG_CLIENT_INIT.swap(
+                mock_client_init as *const () as *mut c_void,
+                Ordering::AcqRel,
+            );
+            let prev_svc = ORIG_CLIENT_GET_SERVICE.swap(
+                mock_client_get_service as *const () as *mut c_void,
+                Ordering::AcqRel,
+            );
+            MOCK_INIT_HR.store(S_OK, Ordering::Release);
+
+            // 1a. IAudioClient::Release returning rc == 1 must NOT evict; rc == 0 evicts both.
+            {
+                let mut st = lock_render_state();
+                st.record_client_format(client_a, fmt_8ch);
+                st.bind_format(client_a, render_a, fmt_8ch);
+            }
+            MOCK_RELEASE_RC.store(1, Ordering::Release);
+            // SAFETY: Calling detour with mock trampoline installed above.
+            assert_eq!(unsafe { detour_client_release(client_a as *mut c_void) }, 1);
+            {
+                let mut st = lock_render_state();
+                assert_eq!(st.lookup_client_format(client_a), Some(fmt_8ch));
+                assert!(
+                    st.slots
+                        .iter()
+                        .any(|s| s.client_ptr == render_a && s.exact_layout)
+                );
+            }
+            MOCK_RELEASE_RC.store(0, Ordering::Release);
+            // SAFETY: Calling detour with mock trampoline returning refcount 0.
+            assert_eq!(unsafe { detour_client_release(client_a as *mut c_void) }, 0);
+            {
+                let mut st = lock_render_state();
+                assert_eq!(st.lookup_client_format(client_a), None);
+                assert!(!st.slots.iter().any(|s| s.client_ptr == render_a));
+            }
+
+            // 1b. IAudioRenderClient::Release returning rc == 0 evicts both render slot & owner client.
+            {
+                let mut st = lock_render_state();
+                st.record_client_format(client_r, fmt_8ch);
+                st.bind_format(client_r, render_r, fmt_8ch);
+            }
+            MOCK_RELEASE_RC.store(0, Ordering::Release);
+            // SAFETY: Calling detour with mock trampoline returning refcount 0.
+            assert_eq!(unsafe { detour_render_release(render_r as *mut c_void) }, 0);
+            {
+                let mut st = lock_render_state();
+                assert_eq!(st.lookup_client_format(client_r), None);
+                assert!(!st.slots.iter().any(|s| s.client_ptr == render_r));
+            }
+
+            // 2. Initialize where `parse_waveformat` returns `None` erases stale `client_formats[this]`.
+            {
+                let mut st = lock_render_state();
+                st.record_client_format(client_b, fmt_8ch);
+                st.bind_format(client_b, render_b, fmt_8ch);
+            }
+            let unsupported_wf = WAVEFORMATEX {
+                w_format_tag: 0x0055, // MPEG Layer-3 (unsupported -> parse_waveformat == None)
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 192_000,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            // SAFETY: `unsupported_wf` is a valid stack `WAVEFORMATEX`.
+            assert!(unsafe { parse_waveformat(&unsupported_wf) }.is_none());
+            // SAFETY: Calling `detour_client_initialize` with mock trampoline and unsupported format.
+            let hr_init = unsafe {
+                detour_client_initialize(
+                    client_b as *mut c_void,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    200_000,
+                    0,
+                    &unsupported_wf,
+                    null(),
+                )
+            };
+            assert_eq!(hr_init, S_OK);
+            assert_eq!(
+                lock_render_state().lookup_client_format(client_b),
+                None,
+                "unsupported format Initialize must erase stale client_formats entry"
+            );
+
+            // 3. GetService miss must reset existing `slots[render_b]` (`exact_layout = false`).
+            MOCK_GET_SVC_RENDER_PTR.store(render_b, Ordering::Release);
+            let mut out_render: *mut c_void = null_mut();
+            // SAFETY: Calling `detour_client_get_service` with mock trampoline and valid pointers.
+            let hr_svc = unsafe {
+                detour_client_get_service(
+                    client_b as *mut c_void,
+                    &IID_IAUDIO_RENDER_CLIENT,
+                    &mut out_render,
+                )
+            };
+            assert_eq!(hr_svc, S_OK);
+            assert_eq!(out_render as usize, render_b);
+            {
+                let st = lock_render_state();
+                let slot = st
+                    .slots
+                    .iter()
+                    .find(|s| s.client_ptr == render_b)
+                    .expect("render_b slot still tracked");
+                assert!(
+                    !slot.exact_layout,
+                    "GetService miss must clear exact_layout"
+                );
+                assert!(!slot.format_verified);
+                assert!(!slot.rate_verified);
+            }
+
+            // 4. Reused render_b after reset must NOT zero-fill past a smaller 2ch i16 buffer.
+            let mut mem = MaybeUninit::<AudioTapSharedState>::zeroed();
+            // SAFETY: `AudioTapSharedState` consists solely of atomics.
+            let shm = unsafe { mem.assume_init_mut() };
+            shm.init_fresh(true, true, 0);
+            let ring = LockFreeAudioTapRing::new();
+            let mut buf = [0xAAu8; 512]; // 32 frames * 4B i16 = 128B + 384B canary
+            {
+                let mut st = lock_render_state();
+                st.record_get_buffer(
+                    render_b,
+                    buf.as_mut_ptr() as usize,
+                    32,
+                    default_mix_format(),
+                );
+                let flags = process_render_release_buffer(
+                    &mut st,
+                    &ring,
+                    Some(shm),
+                    render_b,
+                    32,
+                    0,
+                    1_000,
+                );
+                assert_ne!(flags & AUDCLNT_BUFFERFLAGS_SILENT, 0);
+                assert!(
+                    buf[128..].iter().all(|&b| b == 0xAA),
+                    "reset slot must never zero-fill past real buffer"
+                );
+                st.evict_com_object(render_b);
+            }
+
+            ORIG_CLIENT_RELEASE.store(prev_rel, Ordering::Release);
+            ORIG_RENDER_RELEASE.store(prev_rrel, Ordering::Release);
+            ORIG_CLIENT_INIT.store(prev_init, Ordering::Release);
+            ORIG_CLIENT_GET_SERVICE.store(prev_svc, Ordering::Release);
         }
     }
 }
@@ -2053,8 +2402,8 @@ mod tests {
 
         let ring = LockFreeAudioTapRing::new();
         let mut st = RenderState::new();
-        st.bind_format(0xA001, fmt);
-        st.bind_format(0xB002, fmt);
+        st.bind_format(0, 0xA001, fmt);
+        st.bind_format(0, 0xB002, fmt);
 
         // 1. Toggling enabled=0 before ReleaseBuffer still clears last_buf_ptr and leaves buffer untouched.
         let mut buf_a = [0x11u8; 16]; // 4 frames of stereo i16

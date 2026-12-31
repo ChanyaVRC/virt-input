@@ -48,6 +48,7 @@ pub(crate) mod win_dinput {
     const DISCL_NONEXCLUSIVE: DWORD = 0x0000_0002;
     const DISCL_FOREGROUND: DWORD = 0x0000_0004;
     const DISCL_BACKGROUND: DWORD = 0x0000_0008;
+    const DISCL_NOWINKEY: DWORD = 0x0000_0010;
 
     const DIGDD_PEEK: DWORD = 0x0000_0001;
     const INFINITE: DWORD = 0xFFFF_FFFF;
@@ -907,9 +908,10 @@ pub(crate) mod win_dinput {
     }
 
     fn handle_set_coop(slot: usize, this: *mut c_void, hwnd: HWND, dw_flags: DWORD) -> HRESULT {
-        let is_active = active_shm_for_ext().is_some();
-        let eff_flags = if is_active {
-            (dw_flags & !(DISCL_EXCLUSIVE | DISCL_FOREGROUND))
+        let should_virtualize = active_shm_for_ext()
+            .is_some_and(|shm| this.is_null() || is_virtualized_device(&shm, this));
+        let eff_flags = if should_virtualize {
+            (dw_flags & !(DISCL_EXCLUSIVE | DISCL_FOREGROUND | DISCL_NOWINKEY))
                 | DISCL_NONEXCLUSIVE
                 | DISCL_BACKGROUND
         } else {
@@ -921,7 +923,7 @@ pub(crate) mod win_dinput {
             let f: FnSetCooperativeLevel = unsafe { core::mem::transmute(orig) };
             // SAFETY: Forwarding arguments with adjusted flags.
             let hr = unsafe { f(this, hwnd, eff_flags) };
-            if hr < 0 && is_active {
+            if hr < 0 && should_virtualize {
                 return DI_OK;
             }
             return hr;
@@ -1914,6 +1916,88 @@ pub(crate) mod win_dinput {
                 DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
             );
 
+            // DISCL_NOWINKEY must be masked out alongside DISCL_FOREGROUND so DirectInput does
+            // not reject `DISCL_BACKGROUND | DISCL_NOWINKEY` with E_INVALIDARG.
+            let hr_nowinkey = handle_set_coop(
+                slot,
+                null_mut(),
+                0x9999,
+                DISCL_FOREGROUND | DISCL_NONEXCLUSIVE | DISCL_NOWINKEY,
+            );
+            assert_eq!(hr_nowinkey, DI_OK);
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
+            );
+
+            // Non-virtualized devices (e.g. physical FFB wheel when gamepad slot 0 is disconnected
+            // or non-virtualized HID) pass flags and errors through unmodified even while active.
+            let mut vtbl = [null_mut(); 16];
+            vtbl[VTBL_DIDEV_GET_DEVICE_INFO] = fake_get_device_info as *const () as *mut c_void;
+            let mut kb_dev = FakeComDevice {
+                vtbl: &vtbl,
+                dev_type: DI8DEVTYPE_KEYBOARD,
+                gdi_calls: AtomicU32::new(0),
+            };
+            let mut ffb_wheel = FakeComDevice {
+                vtbl: &vtbl,
+                dev_type: DI8DEVTYPE_JOYSTICK_MIN,
+                gdi_calls: AtomicU32::new(0),
+            };
+            let mut other_hid = FakeComDevice {
+                vtbl: &vtbl,
+                dev_type: 0x11,
+                gdi_calls: AtomicU32::new(0),
+            };
+            let kb_ptr = (&mut kb_dev as *mut FakeComDevice) as *mut c_void;
+            let ffb_ptr = (&mut ffb_wheel as *mut FakeComDevice) as *mut c_void;
+            let hid_ptr = (&mut other_hid as *mut FakeComDevice) as *mut c_void;
+
+            // Virtualized keyboard strips DISCL_NOWINKEY and rewrites to NONEXCLUSIVE | BACKGROUND.
+            COOP_RETURN_HR.store(DI_OK, Ordering::Release);
+            assert_eq!(
+                handle_set_coop(
+                    slot,
+                    kb_ptr,
+                    0x9999,
+                    DISCL_FOREGROUND | DISCL_NONEXCLUSIVE | DISCL_NOWINKEY,
+                ),
+                DI_OK
+            );
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_NONEXCLUSIVE | DISCL_BACKGROUND
+            );
+
+            // Non-virtualized HID passes through DISCL_EXCLUSIVE | DISCL_FOREGROUND and errors.
+            COOP_RETURN_HR.store(DIERR_INVALIDPARAM, Ordering::Release);
+            assert_eq!(
+                handle_set_coop(slot, hid_ptr, 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND),
+                DIERR_INVALIDPARAM
+            );
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_EXCLUSIVE | DISCL_FOREGROUND
+            );
+
+            // Disconnected gamepad slot 0 -> physical FFB wheel passes through unmodified.
+            shm.set_gamepad_connected(0, false);
+            COOP_RETURN_HR.store(DI_OK, Ordering::Release);
+            assert_eq!(
+                handle_set_coop(slot, ffb_ptr, 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND),
+                DI_OK
+            );
+            assert_eq!(
+                LAST_COOP_FLAGS.load(Ordering::Acquire),
+                DISCL_EXCLUSIVE | DISCL_FOREGROUND
+            );
+
+            // Clean up stack fake COM device addresses from global cache.
+            if let Ok(mut st) = runtime().lock() {
+                let ptrs = [kb_ptr as usize, ffb_ptr as usize, hid_ptr as usize];
+                st.devices.retain(|(a, _)| !ptrs.contains(a));
+            }
+
             // When active, even if underlying SetCooperativeLevel fails, returns DI_OK
             COOP_RETURN_HR.store(DIERR_INVALIDPARAM, Ordering::Release);
             assert_eq!(
@@ -1925,7 +2009,7 @@ pub(crate) mod win_dinput {
             shm.active.store(0, Ordering::Release);
             COOP_RETURN_HR.store(DIERR_INVALIDPARAM, Ordering::Release);
             assert_eq!(
-                handle_set_coop(slot, null_mut(), 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND,),
+                handle_set_coop(slot, null_mut(), 0x9999, DISCL_EXCLUSIVE | DISCL_FOREGROUND),
                 DIERR_INVALIDPARAM
             );
             assert_eq!(
