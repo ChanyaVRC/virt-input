@@ -217,14 +217,14 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "virt-input-capi"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "virt-input-host",
 ]
 
 [[package]]
 name = "virt-input-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "virt-input-hook"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "minhook",
  "virt-input-protocol",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "virt-input-host"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "virt-input-protocol",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "virt-input-protocol"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zmij"
