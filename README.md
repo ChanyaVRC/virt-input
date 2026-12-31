@@ -5,6 +5,13 @@ processes (desktop applications, browsers/CEF/Electron, Unity/Unreal/Godot/SDL2 
 32-bit WoW64 binaries) without stealing the host OS cursor, keyboard focus, or physical gamepad
 state.
 
+> [!IMPORTANT]
+> **Terms of Service & Responsible Use:** Always follow the Terms of Service (ToS), EULA, and rules
+> of any game, application, or platform you target. Do **not** use this software to bypass
+> anti-cheat systems, automate online/multiplayer games where automation is prohibited, or violate
+> third-party terms. The built-in anti-cheat guard is a safety precaution only—you are solely
+> responsible for ensuring your use is permitted.
+
 ---
 
 ## Crate Architecture
